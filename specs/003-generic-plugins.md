@@ -3,7 +3,7 @@
 *   **Status:** Draft
 *   **Authors:** @spron-in
 *   **Created:** 2026-04-09
-*   **Last Updated:** 2026-09-28
+*   **Last Updated:** 2026-12-02 (delegated user token: the proxy strips the caller's credentials and mints `X-Everest-User`, the API bounds it by the user's RBAC and the plugin's declared permissions, §10.1–10.3, §11.3). 2026-09-28
 *   **Related Issues:** [openeverest#2661](https://github.com/openeverest/openeverest/issues/2661) (plugin UI design), [openeverest#3076](https://github.com/openeverest/openeverest/pull/3076) (implementation)
 *   **Related specs:** [001 — Modular core / Provider plugins](./001-plugins-architecture.md)
 
@@ -766,23 +766,48 @@ The OpenEverest API server exposes:
 
 The browser never calls a plugin backend directly. All requests are:
 
-1. Authenticated by the host (session cookie / OIDC token validated).
+1. Authenticated by the host (session cookie / OIDC token validated), whatever the method. The only exception is a `GET`/`HEAD` for an asset the plugin declares — its frontend bundle and its icons — which the UI loads with `import()` and `<img>` and which is public by declaration.
 2. RBAC-checked: the requesting user must have `use` on the `plugins` resource for the object `{cluster}/{pluginName}`.
-3. Forwarded to the backend with an `X-Everest-User` header containing a short-lived, signed JWT carrying `{ sub, namespaces, pluginName, exp }`.
-4. Audit-logged by the host.
+3. Stripped of the caller's credentials: the `Authorization` and `Cookie` headers, and any `X-Everest-User` the caller sent, never reach the backend.
+4. Forwarded to the backend with an `X-Everest-User` header holding a **delegated user token** minted for that request (§10.2).
+5. Audit-logged by the host.
 
-This gives the host complete visibility over plugin traffic and prevents plugins from acting outside the user's own RBAC scope.
+The caller's own session token is never forwarded, to an in-cluster backend or an external one. A plugin backend receives a credential issued for it, never one issued to the browser: forwarding the session token would let any plugin, or anything it leaks to, act as the user everywhere until the session ends. This is how comparable hosts behave — Argo CD's proxy extensions strip `Cookie` and `Authorization`, Grafana sends app plugins a signed `X-Grafana-Id` token and no cookies, and the MCP authorization spec forbids token passthrough outright.
 
 ### 10.2 Backend authentication to OpenEverest
 
-When a plugin backend needs to call OpenEverest APIs on behalf of the user, it uses the `X-Everest-User` JWT as a bearer token. The host validates it and enforces the user's own permissions — the plugin cannot escalate privilege.
+When a plugin backend needs to call OpenEverest APIs on behalf of the user, it sends the `X-Everest-User` token as a bearer token. The token follows the delegation semantics of [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693) (OAuth 2.0 Token Exchange): the plugin keeps its own identity and acts *for* the user, rather than becoming the user. The proxy performs the exchange itself, so a plugin needs no token endpoint.
+
+**Claims.** The token is a JWS signed with the same key as OpenEverest session tokens:
+
+| Claim | Value |
+|---|---|
+| `iss` | The OpenEverest session issuer |
+| `aud` | `openeverest-api` — the token is issued for the OpenEverest API, not for the plugin |
+| `sub` | The user's subject, exactly as in their session token. SSO tokens also carry `oidc_issuer` and the display claims (`name`, `email`, `preferred_username`) |
+| `act` | `{ "sub": "plugin:<name>" }` — the plugin acting for the user |
+| `permissions` | The plugin's `spec.permissions` at the time the token was minted |
+| `sealed_groups` | The user's groups, encrypted with a key derived from the signing key. The plugin cannot read them; the API decrypts them to evaluate group grants. Groups are not disclosed to plugins (spec 013 §4.8) |
+| `jti`, `iat`, `nbf`, `exp` | A fresh ID; `exp` is at most 5 minutes after minting and never later than the user's own token |
+
+**What the API allows.** A request carrying a delegated token is allowed only if all of these hold:
+
+1. The user's own RBAC policy allows it. The plugin cannot do anything the user cannot do.
+2. The plugin declares the verb and resource in `spec.permissions` (`*` matches any verb or any resource). A plugin that declares nothing can call nothing: the declaration is required, not advisory, and is what an administrator reviews before installing the plugin.
+3. The plugin named in `act` still exists and is enabled.
+
+The token is rejected on the plugin proxy itself, so one plugin cannot use it to reach another, and it is not accepted by the session and token endpoints. It cannot be refreshed. Logging out does not revoke delegated tokens already issued; they expire within 5 minutes.
+
+The daemon write denylist (§10.4) does not apply: a daemon acts with no human behind it, while a delegated token is bounded by the user's own policy and the plugin's declaration.
+
+**Verifying identity without calling back.** A backend that only needs to know who the user is can verify the token's signature against the host's public key and read `sub`, instead of trusting a plain header. The host publishes its signing keys as a JWKS document for this, as Google IAP and Grafana do for their signed identity headers.
 
 ### 10.3 Hosting modes
 
 | Mode | How it works |
 |---|---|
 | **In-cluster** | `serviceRef` names a Kubernetes `Service`. Host resolves DNS internally. No public ingress needed. |
-| **External** | `externalUrl` is an HTTPS endpoint. Credentials (e.g. API key) from a `Secret` are passed as `Authorization` header. |
+| **External** | `externalUrl` is an HTTPS endpoint. The plugin's own credential, from the `Secret` named by `credentialsSecretRef`, is sent as the `Authorization` header so the backend can tell the host's requests from anyone else's. It authenticates the host to the backend, never the user — the user's identity travels in `X-Everest-User` (§10.2). |
 
 ### 10.4 Daemon mode
 
@@ -1152,7 +1177,7 @@ Kubernetes cluster**, not per Everest namespace.
 
 ### 11.3 Defense in depth
 
-Even if a plugin backend attempts to call OpenEverest APIs directly, it can only act under the user identity carried in the JWT, which is bound to that user's existing RBAC policy. A plugin cannot read resources the user cannot read, and cannot mutate resources the user cannot mutate.
+Even if a plugin backend attempts to call OpenEverest APIs directly, it can only act under the delegated token (§10.2), which is bound to that user's existing RBAC policy and to the plugin's declared `spec.permissions`. A plugin cannot read resources the user cannot read, cannot mutate resources the user cannot mutate, and cannot reach resources it did not declare. It never holds the user's session token.
 
 For **daemon mode**, the autonomous plugin service token (§10.4) is bound to the declared `spec.permissions` and to the plugin name — it is not a user identity. It cannot be used to assume a user's privileges, and it is unconditionally denied write access to spec-001 resources. The token is rotated automatically and revoked on `InstalledExtension` deletion.
 
