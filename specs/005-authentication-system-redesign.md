@@ -606,8 +606,10 @@ The API server uses Kubernetes `TokenReview` against the cluster that owns the w
 requesting the configured audience. It requires an authenticated response with that
 audience and the ServiceAccount namespace, name, UID and pod binding; it rejects missing,
 expired, wrong-audience, unbound, or otherwise invalid tokens. It resolves that verified
-identity to exactly one enabled, non-deleting Plugin in the same cluster, with matching
-backend namespace and ServiceAccount name. Ambiguous bindings fail closed. It verifies
+identity to exactly one enabled, non-deleting Plugin registered for that cluster, with
+matching backend namespace and ServiceAccount name. The Plugin registry may live on the
+management cluster; the workload cluster is selected by trusted server configuration,
+not by a request parameter. Ambiguous bindings fail closed. It verifies
 the bound pod and ServiceAccount still exist with the returned UIDs and the pod uses that
 ServiceAccount. It never trusts a caller-supplied Plugin name or an unverified JWT claim
 to select the principal. API-server access to `TokenReview` and those Kubernetes objects
@@ -617,8 +619,8 @@ Only the API server signs the resulting access JWT. Its response is the existing
 `access_token`, `token_type: "Bearer"`, `expires_in` shape, with no refresh token. The
 signed claims include `iss`, `aud` for the OpenEverest API, a fresh `jti`, `iat`, `exp`,
 `typ: "plugin"`, `sub: "plugin:<cluster>/<name>"`, the Plugin UID and generation, and
-the verified ServiceAccount and pod identities including their UIDs. The JWT lifetime is at most 15
-minutes and never outlives the validated source token. After successful TokenReview,
+the verified ServiceAccount and pod identities including their UIDs. The JWT lifetime is
+at most 15 minutes and never outlives the validated source token. After successful TokenReview,
 the source JWT's signed `exp` can be used to cap that lifetime; reject a missing or
 invalid expiry. The server and workload do not persist the issued JWT in a Secret or
 another durable store. The workload keeps it in memory and exchanges the current
