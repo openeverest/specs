@@ -1,4 +1,4 @@
-# Authentication System Redesign: Sessions, Tokens, and Workload Identity
+# Authentication System Redesign: Sessions, Tokens, and API Principals
 
 *   **Status:** Draft
 *   **Authors:** @recharte
@@ -31,8 +31,9 @@ components:
    discrimination (password, refresh_token) replaces the old `/v1/session`, with
    `/v1/auth/revoke` for logout and `/v1/profile/tokens` for PAT management.
 
-For in-cluster workloads, §4.12 adds a non-human identity backed by a projected
-Kubernetes ServiceAccount token. This is separate from future standalone service accounts.
+§4.12 defines the API principals plugin backends use: a delegated user token for work done
+for a user, and a workload identity for autonomous in-cluster daemons. These are separate
+from future standalone service accounts.
 
 ## 2. Motivation
 
@@ -126,7 +127,7 @@ every command operates against Kubernetes directly using the caller's kubeconfig
 
 *   **Standalone service accounts** (non-human identities not bound to a Kubernetes
     workload). The design must not preclude them, but they are a later phase. Plugin
-    workload identities are in scope (§4.12).
+    delegated and workload principals are in scope (§4.12).
 *   **OIDC browser-based SSO login from the CLI** (Authorization Code + PKCE in
     `everestctl`). Internal username/password login is in scope now; OIDC CLI login is a
     later phase. (OIDC token *validation* against the API is unchanged and remains
@@ -186,7 +187,8 @@ unchanged.
 | Token | Format | Lifetime | Storage | Revocation | Primary use |
 |-------|--------|----------|---------|------------|-------------|
 | **Access JWT** | Self-contained RS256 JWT, `iss="everest"` | Short (default ~15 min) | None (stateless) | Expiry + blocklist | Interactive CLI/UI requests |
-| **Workload access JWT** | Everest-signed JWT with typed principal | At most 15 min | In workload memory | Expiry + live identity checks | Autonomous plugin requests (§4.12) |
+| **Delegated user JWT** | Everest-signed JWT with `principal_type=delegated` | At most 5 min and the parent session | In the plugin request | Expiry + parent-session blocklist + live Plugin checks | Plugin backend calls for a user (§4.12) |
+| **Workload access JWT** | Everest-signed JWT with `principal_type=plugin` | At most 15 min | In workload memory | Expiry + live Plugin binding checks | Autonomous plugin requests (§4.12) |
 | **Refresh token** | Opaque, prefixed `everest_rt_<rand>` | Long (default ~30 days) | Hashed in registry | Delete record (instant) | Renew access JWTs |
 | **PAT** | Opaque, prefixed `everest_pat_<rand>` | Configurable; optional non-expiring; defaults to an expiry | Hashed in registry | Delete record (instant) | Automation / API keys |
 
@@ -297,7 +299,8 @@ Subjects encode an identity and the credential class that produced the request:
 |------------|---------|-------|
 | Interactive login (access JWT) | `alice:login` | unchanged from today |
 | PAT | `alice:pat` | same underlying user identity as `alice:login` |
-| Plugin workload | `plugin:<cluster>/<name>` | typed plugin principal, bound to the Plugin UID |
+| Delegated plugin request | the user's subject | `act.sub` is `plugin:<cluster>/<name>` |
+| Plugin workload | `plugin:<cluster>/<name>` | autonomous plugin principal, bound to the Plugin UID |
 | _(future)_ Service account | `svc:ci-bot` | distinct identity namespace |
 
 RBAC subject resolution (`pkg/rbac/`) must map `alice:login` and `alice:pat` to the **same
@@ -306,22 +309,17 @@ reserved for the future service-account phase and flows through the same middlew
 registry, and policy plumbing — making service accounts an additive change rather than a
 rewrite.
 
-The subject alone is not a trusted discriminator. Issuance and authentication establish a
-principal kind (`user` or `plugin`) in trusted request context; for new Everest access JWTs
-it is the signed payload claim `typ`, not the JWT header `typ`. Plugin JWTs without the
-expected kind and binding claims are rejected, not interpreted as user tokens. Existing
-untyped login JWTs and validated external user tokens remain user credentials on their
-existing authentication paths; an untrusted subject prefix must never select the plugin
-path. PATs are resolved as users by their registry records.
+Every authenticated request resolves to exactly one principal kind before authorization:
+`user`, `delegated`, or `plugin`. New Everest access JWTs carry the signed payload claim
+`principal_type`; existing untyped login and SSO JWTs remain `user` credentials. A
+`delegated` token must carry `act`; a `plugin` token must have a plugin subject. Unknown
+types, plugin-only claims on another type, or a missing required binding are rejected.
+Authorization never infers the kind from a subject prefix. PATs resolve to users through
+their registry records.
 
-Reserve the local account names `plugin` and `svc` on creation and rename. Before enabling
-workload identity, installations with existing conflicting local accounts must rename them
-and update their policies; do not silently reinterpret, disable, or grant their identities.
-External identities are classified by their validated authentication path, not their names.
-Authorization must also keep the typed namespaces disjoint: a human subject or group
-whose text resembles `plugin:<cluster>/<name>` or `svc:<name>` cannot match a plugin or
-service-account policy binding. The same holds for delegated user identities. This must
-be enforced at policy evaluation, not only when parsing a JWT.
+The prefixes `plugin:` and `svc:` identify non-human principals. Local account names cannot
+contain `:`. A validated external subject or group value with either prefix is rejected,
+so a human or group cannot match a plugin or service-account policy binding.
 
 ### 4.5 PAT authentication middleware
 
@@ -578,18 +576,40 @@ servers without switching the default context.
 A token-management view in the UI lets users create (show-once), list, and revoke PATs via
 the same `/v1/profile/tokens` endpoints. TypeScript types are regenerated by `make gen`.
 
-### 4.12 Non-human identities: plugin workloads
+### 4.12 Plugin principals and credentials
 
-A plugin daemon acts for itself, not for a user. An in-cluster daemon opts in using the
-Plugin's backend ServiceAccount (§10.4 of [spec 003](003-generic-plugins.md)); without
-that binding it has no autonomous OpenEverest identity. A workload identity is not a
-personal access token, a refresh token, or a delegated user token. This section does not
-define standalone service accounts or external workload federation.
+Plugins can call the API in two ways. Their API access declarations, proxy behavior, and
+authorization ceilings are specified in [spec 003 §10–§11](003-generic-plugins.md#10-backend-model);
+this section defines the credentials and principals.
 
-**Exchange.** The plugin chart projects a short-lived, pod-bound ServiceAccount token
-whose audience is the configured, installation-specific OpenEverest workload-token
-audience, distinct from the Kubernetes API audience. The daemon reads the projected file
-and sends it over TLS:
+**Plugin reference.** A plugin principal is `plugin:<cluster>/<name>` plus the Plugin UID.
+`<cluster>` is the registered cluster whose `plugins:use` object is `<cluster>/<name>`.
+Today the only served cluster is `main`. A token for a deleted and recreated Plugin with
+the same name is rejected because the UID differs.
+
+**Delegated user token.** The plugin proxy mints it for each authenticated user request
+it forwards to an in-cluster or external backend. It is never issued by `/v1/auth/token`,
+cannot be refreshed or exchanged, and is not accepted by the plugin proxy. Its claims are:
+
+| Claim | Value |
+|---|---|
+| `iss`, `aud` | Everest issuer and `openeverest-api` |
+| `principal_type` | `delegated` |
+| `sub` and user identity claims | Copied from the parent session, so RBAC identifies the same user |
+| `act` | `{ "sub": "plugin:<cluster>/<name>", "plugin_uid": "<uid>" }` |
+| `sealed_groups` | The user's groups, encrypted for the API server and unreadable by the plugin |
+| `parent_jti`, `parent_exp` | The parent session token's revocation key |
+| `jti`, `iat`, `exp` | A fresh ID; `exp` is at most 5 minutes and no later than the parent session |
+
+It carries no permissions. Each request checks the live Plugin UID, enabled state, and its
+current delegated declaration, and rejects it if the parent session is blocklisted. Logging
+out therefore revokes delegated tokens derived from that session.
+
+**Plugin workload identity.** An in-cluster daemon may opt in by naming its ServiceAccount
+in the Plugin's `spec.access.workload.serviceAccountRef`. The chart projects a short-lived,
+pod-bound ServiceAccount token whose audience is the configured, installation-specific
+OpenEverest workload-token audience, distinct from the Kubernetes API audience. The daemon
+reads the projected file and sends it over TLS:
 
 ```http
 POST /v1/auth/token
@@ -602,52 +622,49 @@ Content-Type: application/json
 }
 ```
 
-The API server uses Kubernetes `TokenReview` against the cluster that owns the workload,
-requesting the configured audience. It requires an authenticated response with that
-audience and the ServiceAccount namespace, name, UID and pod binding; it rejects missing,
-expired, wrong-audience, unbound, or otherwise invalid tokens. It resolves that verified
-identity to exactly one enabled, non-deleting Plugin registered for that cluster, with
-matching backend namespace and ServiceAccount name. The Plugin registry may live on the
-management cluster; the workload cluster is selected by trusted server configuration,
-not by a request parameter. Ambiguous bindings fail closed. It verifies
-the bound pod and ServiceAccount still exist with the returned UIDs and the pod uses that
-ServiceAccount. It never trusts a caller-supplied Plugin name or an unverified JWT claim
-to select the principal. API-server access to `TokenReview` and those Kubernetes objects
-is required; lookup or verification errors fail closed.
+The API server uses Kubernetes `TokenReview` against the served cluster, requesting the
+configured audience. It requires an authenticated response with that audience and the
+ServiceAccount namespace, name, UID and pod binding. It resolves that verified identity to
+exactly one enabled, non-deleting Plugin with the matching `serviceAccountRef`; ambiguous
+bindings fail closed. It verifies the bound pod and ServiceAccount still exist with the
+returned UIDs and the pod uses that ServiceAccount. It never trusts a caller-supplied
+Plugin name or an unverified JWT claim to select the principal, and lookup or verification
+errors fail closed.
 
 Only the API server signs the resulting access JWT. Its response is the existing
 `access_token`, `token_type: "Bearer"`, `expires_in` shape, with no refresh token. The
-signed claims include `iss`, `aud` for the OpenEverest API, a fresh `jti`, `iat`, `exp`,
-`typ: "plugin"`, `sub: "plugin:<cluster>/<name>"`, the Plugin UID and generation, and
-the verified ServiceAccount and pod identities including their UIDs. The JWT lifetime is
-at most 15 minutes and never outlives the validated source token. After successful TokenReview,
-the source JWT's signed `exp` can be used to cap that lifetime; reject a missing or
-invalid expiry. The server and workload do not persist the issued JWT in a Secret or
-another durable store. The workload keeps it in memory and exchanges the current
-projected token again before expiry. The controller does not hold a signing key. Rotate
-the server's signing keys as for other access JWTs; a rejected JWT causes a fresh
-exchange, not an attempt to reuse a controller-issued credential.
+signed claims include `iss`, `aud: openeverest-api`, `principal_type: plugin`,
+`sub: plugin:<cluster>/<name>`, `plugin_uid`, the verified ServiceAccount namespace,
+name, and UID, the pod name and UID, and a fresh `jti`, `iat`, and `exp`. Its lifetime
+is at most 15 minutes and never outlives the validated source token. The server and
+workload do not persist it. The workload exchanges its current projected token again
+before expiry. No controller or Secret holds a plugin signing key or access token.
 
-**Use and revocation.** Every request verifies signature, issuer, audience, expiry,
-`jti`/blocklist, principal kind and binding claims. It also checks the live Plugin UID,
-enabled state, generation, backend ServiceAccount binding, ServiceAccount UID and pod UID.
-Deletion, replacement, disabling, or rebinding therefore rejects the next request made
-with the old JWT; a deleted and recreated object with the same name is not the same
-identity. A new exchange must independently verify the current binding. A Plugin spec
-change requires a new exchange, so re-enabling or reverting a change cannot resurrect
-an old JWT.
-The authorization ceiling and live permission checks are defined in spec 003 §10.4.
-Authorization and its failure mode do not depend on whether ordinary user RBAC is enabled.
-Open streams stop no later than token expiry; their per-event authorization must observe
-current permissions. A change to identity binding is guaranteed to reject the next request,
-not necessarily to terminate an already open stream immediately.
+Each workload request checks the live Plugin UID, enabled state, current workload
+declaration, and that `serviceAccountRef` still names the token's ServiceAccount. Pod
+and ServiceAccount existence are checked at exchange time; replacing either requires a
+new exchange, and an already issued token is bounded by its short lifetime.
 
-The ServiceAccount token and the access JWT are bearer credentials. Anyone who can read
+**Credential eligibility.**
+
+| Endpoint class | User | Delegated | Plugin workload |
+|---|---|---|---|
+| Resource API, events, `/permissions`, `plugin-context` | User RBAC | User RBAC ∩ delegated declaration | Workload declaration ∩ fixed ceiling |
+| Plugin proxy | `plugins:use` | Denied | Denied |
+| Token endpoint | Login and refresh grants | Never a credential | Only as a projected-token exchange |
+| Account, credential, or policy management | User RBAC | Denied | Denied |
+
+Open streams stop no later than the credential expiry. Per-event authorization uses the
+current Plugin state and declaration, so disabling a plugin or narrowing a declaration
+stops later events for its open streams. Audit records the user and acting plugin for a
+delegated token, and the plugin principal and UID for a workload token. Never log either
+credential.
+
+The ServiceAccount token and workload JWT are bearer credentials. Anyone who can read
 either can impersonate the workload within its limits. Administrators must restrict who
-can create pods using that ServiceAccount, request its tokens, or read the pod's projected
-credentials. An audience prevents using this projected token at the Kubernetes API, not
-theft or impersonation by an actor with Kubernetes control over the workload. Do not log
-either token. Audit the typed principal and Plugin UID, never credential contents.
+can create pods using that ServiceAccount, request its tokens, or read projected credentials.
+An audience prevents using the projected token at the Kubernetes API, not theft or
+impersonation by an actor with Kubernetes control over the workload.
 
 ## 5. Validation
 
@@ -665,16 +682,17 @@ This specification is considered implemented when:
 
 - **Subject scoping is correct:** Requests authenticated via `:login` (interactive JWT) and
   `:pat` (Personal Access Token) are scoped to the same user identity for RBAC purposes.
-  Plugin subjects cannot collide with user subjects; future `svc:` subjects (service
-  accounts) are unaffected by existing policy. Legacy untyped user credentials still work.
+  External subjects and groups cannot use `plugin:` or `svc:`; future `svc:` subjects
+  (service accounts) are unaffected by existing policy. Legacy untyped user credentials
+  still work, and authorization never infers a principal from a subject prefix.
 
-- **Workload exchange and revocation work:** A valid projected token exchanges for an
-  API-server-signed JWT with the claims and lifetime in §4.12, without any refresh token
-  or persisted access JWT. Wrong audience, an unbound token, ambiguous bindings, failed
-  TokenReview, and deleted, disabled, replaced or rebound Plugin, pod, or ServiceAccount
-  all fail closed. Test signing-key rotation, source-token rotation, user names that look
-  like plugin subjects, and stream expiry. Spec 003 tests the authorization ceiling
-  with user RBAC both enabled and disabled.
+- **Plugin credentials stay distinct:** Delegated tokens identify the user and acting
+  plugin, are revoked with their parent session, and are rejected by the plugin proxy.
+  A valid projected token exchanges for a workload JWT with the claims and lifetime in
+  §4.12, without any refresh token or persisted access JWT. Wrong audience, an unbound
+  token, ambiguous bindings, failed TokenReview, and deleted, disabled, replaced or
+  rebound Plugins fail closed. Test signing-key rotation, source-token rotation, stream
+  expiry, and the credential eligibility table.
 
 - **Logout revokes both token types:** Calling `POST /v1/auth/revoke` with an access JWT
   immediately blocks that JWT in the blocklist. Calling it with a refresh token immediately
@@ -780,9 +798,9 @@ This specification is considered implemented when:
     `newSkipperFunc`).
 *   `pkg/accounts/types.go` — `Account`, capabilities (incl. `apiKey` placeholder).
 *   `pkg/kubernetes/accounts.go` — Secret-backed store pattern (PBKDF2 hashing).
-*   `pkg/plugintoken/service.go` — passwordless, custom-TTL token minting pattern.
+*   `pkg/plugintoken/delegated.go` — delegated user token minting and group sealing.
 *   [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693) — token exchange.
-*   [Kubernetes ServiceAccount tokens and TokenReview](https://kubernetes.io/docs/reference/access-authn-authz/service-accounts-admin/) — projected, audience- and pod-bound credentials..
+*   [Kubernetes ServiceAccount tokens and TokenReview](https://kubernetes.io/docs/reference/access-authn-authz/service-accounts-admin/) — projected, audience- and pod-bound credentials.
 *   RFC 6749 — OAuth 2.0 Authorization Framework (`grant_type` token endpoint conventions,
     `password` and `refresh_token` grants).
 *   RFC 7009 — OAuth 2.0 Token Revocation (`POST /revoke` pattern).
