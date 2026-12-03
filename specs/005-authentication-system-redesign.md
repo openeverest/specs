@@ -318,6 +318,10 @@ Reserve the local account names `plugin` and `svc` on creation and rename. Befor
 workload identity, installations with existing conflicting local accounts must rename them
 and update their policies; do not silently reinterpret, disable, or grant their identities.
 External identities are classified by their validated authentication path, not their names.
+Authorization must also keep the typed namespaces disjoint: a human subject or group
+whose text resembles `plugin:<cluster>/<name>` or `svc:<name>` cannot match a plugin or
+service-account policy binding. The same holds for delegated user identities. This must
+be enforced at policy evaluation, not only when parsing a JWT.
 
 ### 4.5 PAT authentication middleware
 
@@ -625,10 +629,11 @@ exchange, not an attempt to reuse a controller-issued credential.
 **Use and revocation.** Every request verifies signature, issuer, audience, expiry,
 `jti`/blocklist, principal kind and binding claims. It also checks the live Plugin UID,
 enabled state, generation, backend ServiceAccount binding, ServiceAccount UID and pod UID.
-Deletion, replacement, disabling, or rebinding therefore rejects the next request,
-including an exchange; a deleted and recreated object with the same name is not the same
-identity. A Plugin spec change requires a new exchange, so re-enabling or reverting a
-change cannot resurrect an old JWT.
+Deletion, replacement, disabling, or rebinding therefore rejects the next request made
+with the old JWT; a deleted and recreated object with the same name is not the same
+identity. A new exchange must independently verify the current binding. A Plugin spec
+change requires a new exchange, so re-enabling or reverting a change cannot resurrect
+an old JWT.
 The authorization ceiling and live permission checks are defined in spec 003 §10.4.
 Authorization and its failure mode do not depend on whether ordinary user RBAC is enabled.
 Open streams stop no later than token expiry; their per-event authorization must observe
