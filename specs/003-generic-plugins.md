@@ -3,7 +3,7 @@
 *   **Status:** Draft
 *   **Authors:** @spron-in
 *   **Created:** 2026-04-09
-*   **Last Updated:** 2026-09-28
+*   **Last Updated:** 2026-12-03 (plugin API access: separate delegated and workload declarations, the delegated user token, workload identity, and their authorization ceilings, §7.1, §10.1–10.4, §11.3). 2026-09-28
 *   **Related Issues:** [openeverest#2661](https://github.com/openeverest/openeverest/issues/2661) (plugin UI design), [openeverest#3076](https://github.com/openeverest/openeverest/pull/3076) (implementation)
 *   **Related specs:** [001 — Modular core / Provider plugins](./001-plugins-architecture.md)
 
@@ -94,7 +94,7 @@ The manifest is a Kubernetes `Plugin` CR (cluster-scoped). It declares:
 - Frontend: URL or OCI/ConfigMap reference to the JS bundle.
 - Backend: in-cluster `Service` reference or external HTTPS URL + credentials secret.
 - Extension-point registrations (which slots in the UI/CLI the plugin fills).
-- RBAC permissions the plugin requires against the OpenEverest API. Kubernetes RBAC (Roles, RoleBindings, ServiceAccount) is shipped by the plugin's Helm chart, not declared in the manifest.
+- OpenEverest API access: permissions the backend may use for a user, and an optional autonomous workload identity with its own permissions. Kubernetes RBAC (Roles, RoleBindings, ServiceAccount) is shipped by the plugin's Helm chart, not declared in the manifest.
 - CLI contribution (optional).
 - Compatibility range: which OpenEverest host versions this plugin supports.
 
@@ -176,12 +176,23 @@ spec:
     # externalUrl: "https://sql-explorer.saas.example.com"
     # credentialsSecretRef: "sql-explorer-creds"
 
-  # RBAC: what OpenEverest API resources this plugin needs to call.
-  permissions:
-    - verb: read
-      resource: database-clusters
-    - verb: read
-      resource: database-cluster-connection-details
+  # OpenEverest API access. Each permission is an exact RBAC action and resource.
+  access:
+    # Calls made with X-Everest-User for the user being served (§10.2).
+    delegated:
+      permissions:
+        - verb: read
+          resource: instances
+        - verb: read-connection
+          resource: instances
+    # Optional autonomous daemon identity (§10.4).
+    # workload:
+    #   serviceAccountRef:
+    #     namespace: everest-plugins
+    #     name: sql-explorer
+    #   permissions:
+    #     - verb: read-events
+    #       resource: instances
 
   # CLI contribution (optional).
   cli:
@@ -245,7 +256,6 @@ status:
     - type: Ready
     - type: BundleServed             # plugin-only
     - type: BackendReachable         # plugin-only
-    - type: TokenIssued              # plugin-only, daemon mode
     - type: CRDsInstalled            # plugin-only, stateful plugins
     - type: ProviderRegistered       # provider-only
   installedAt: "2026-05-08T12:00:00Z"
@@ -766,47 +776,144 @@ The OpenEverest API server exposes:
 
 The browser never calls a plugin backend directly. All requests are:
 
-1. Authenticated by the host (session cookie / OIDC token validated).
-2. RBAC-checked: the requesting user must have `use` on the `plugins` resource for the object `{cluster}/{pluginName}`.
-3. Forwarded to the backend with an `X-Everest-User` header containing a short-lived, signed JWT carrying `{ sub, namespaces, pluginName, exp }`.
-4. Audit-logged by the host.
+1. Authenticated by the host (session cookie / OIDC token validated), whatever the method. The only exception is a `GET`/`HEAD` for an asset the plugin declares — its frontend bundle and its icons — which the UI loads with `import()` and `<img>` and which is public by declaration.
+2. RBAC-checked: the requesting user must have `use` on the `plugins` resource for the object `{cluster}/{pluginName}`. Delegated and workload plugin tokens are never accepted on the proxy.
+3. Stripped of the caller's credentials: the `Authorization` and `Cookie` headers, and any `X-Everest-User` the caller sent, never reach the backend.
+4. Forwarded to the backend with an `X-Everest-User` header holding a **delegated user token** minted for that request (§10.2).
+5. Audit-logged by the host.
 
-This gives the host complete visibility over plugin traffic and prevents plugins from acting outside the user's own RBAC scope.
+The caller's own session token is never forwarded, to an in-cluster backend or an external one. A plugin backend receives a credential issued for it, never one issued to the browser: forwarding the session token would let any plugin, or anything it leaks to, act as the user everywhere until the session ends. This is how comparable hosts behave — Argo CD's proxy extensions strip `Cookie` and `Authorization`, Grafana sends app plugins a signed `X-Grafana-Id` token and no cookies, and the MCP authorization spec forbids token passthrough outright.
 
 ### 10.2 Backend authentication to OpenEverest
 
-When a plugin backend needs to call OpenEverest APIs on behalf of the user, it uses the `X-Everest-User` JWT as a bearer token. The host validates it and enforces the user's own permissions — the plugin cannot escalate privilege.
+When a plugin backend needs to call OpenEverest APIs on behalf of the user, it sends the `X-Everest-User` token as a bearer token. The token follows the delegation semantics of [RFC 8693](https://www.rfc-editor.org/rfc/rfc8693): the user remains the subject, and `act` identifies the plugin as `plugin:<cluster>/<name>` with its Plugin UID. The proxy performs the exchange itself, so a plugin needs no token endpoint. Its claims, lifetime, and parent-session revocation are defined in [spec 005 §4.12](005-authentication-system-redesign.md#412-plugin-principals-and-credentials).
+
+**API access declarations.** `spec.access.delegated.permissions` and `spec.access.workload.permissions` are separate lists of exact RBAC action and resource pairs. They do not inherit from each other. `*`, other patterns, unknown actions, and unknown resources are invalid or fail closed. A request is not allowed merely because a policy uses a wildcard; the matching declaration must name that exact action and resource. An empty list grants no API access for that credential.
+
+**What the API allows.** A request carrying a delegated token is allowed only if all of these hold:
+
+1. The user's own RBAC policy allows it. The plugin cannot do anything the user cannot do.
+2. The current Plugin's `spec.access.delegated.permissions` contains the exact action and resource. The declaration is what an administrator reviews before installing the plugin.
+3. The Plugin named by `act` still exists with the same UID and is enabled, and the parent session is not revoked.
+
+The token is rejected on the plugin proxy itself, so one plugin cannot use it to reach another, and it is not accepted as a credential by the token endpoint. It cannot be refreshed. Logging out the parent session revokes it.
+
+**Verifying identity without calling back.** A backend that only needs to know who the user is can verify the token's signature against the host's public key and read `sub` and `act`, instead of trusting a plain header. The host publishes its signing keys as a JWKS document for this, as Google IAP and Grafana do for their signed identity headers.
 
 ### 10.3 Hosting modes
 
 | Mode | How it works |
 |---|---|
 | **In-cluster** | `serviceRef` names a Kubernetes `Service`. Host resolves DNS internally. No public ingress needed. |
-| **External** | `externalUrl` is an HTTPS endpoint. Credentials (e.g. API key) from a `Secret` are passed as `Authorization` header. |
+| **External** | `externalUrl` is an HTTPS endpoint. The plugin's own credential, from the `Secret` named by `credentialsSecretRef`, is sent as the `Authorization` header so the backend can tell the host's requests from anyone else's. It authenticates the host to the backend, never the user — the user's identity travels in `X-Everest-User` (§10.2). |
 
 ### 10.4 Daemon mode
 
 A daemon backend has no user session driving it. It runs continuously and typically polls or reacts to events. To support this:
 
-**Autonomous identity.** The host issues each daemon a long-lived **plugin service token** — a JWT bound to the plugin name (not to any user) and scoped to the permissions declared in `spec.permissions`. The token:
+**Autonomous identity.** An in-cluster daemon opts in by setting
+`spec.access.workload.serviceAccountRef` to its dedicated ServiceAccount. The reference is
+independent of `spec.backend`, so a daemon need not expose a Service; an absent workload
+section grants no autonomous identity. The chart creates the ServiceAccount,
+runs the daemon pod as that account, and projects a pod-bound ServiceAccount token for
+the installation-specific OpenEverest workload-token audience. The host rejects ambiguous
+bindings: an enabled ServiceAccount in a cluster and namespace may identify at most one
+Plugin. A Service selector or pod label alone is not proof of identity.
 
-- Is mounted into the backend pod via a projected `Secret` named `<plugin-name>-token`, refreshed automatically before expiry (default TTL 24 h).
-- Carries claims `{ sub: "plugin:<name>", permissions: [...], exp }`.
-- Is accepted by the OpenEverest API as a bearer token. RBAC checks the declared permissions, not any user identity.
-- Can read but **cannot write** to spec-001 resources, regardless of declared permissions (enforced by a hard-coded denylist — see §16 Q9).
+For example, the chart can project the token into the daemon container:
+
+```yaml
+spec:
+  serviceAccountName: audit
+  containers:
+    - name: daemon
+      # ... image and other settings ...
+      volumeMounts:
+        - name: everest-identity
+          mountPath: /var/run/secrets/openeverest
+          readOnly: true
+  volumes:
+    - name: everest-identity
+      projected:
+        sources:
+          - serviceAccountToken:
+              audience: <installation-workload-audience>
+              expirationSeconds: 3600
+              path: token
+```
+
+Only the daemon containers that need the credential mount this volume; the workload
+reads the file again for each exchange because Kubernetes rotates the projected token.
+
+The daemon exchanges the projected token at `POST /v1/auth/token`, then uses the
+short-lived API-server-signed JWT as a bearer token. The exchange, principal claims,
+live Plugin checks, rotation, and failure behavior are specified in
+[spec 005 §4.12](005-authentication-system-redesign.md#412-plugin-principals-and-credentials).
+The chart does not mount an OpenEverest access-token Secret and the controller does not
+mint tokens or hold the signing key. The Plugin is the identity anchor whether the chart
+created it directly or through an `InstalledExtension`; deleting the Plugin revokes it.
+External backends do not get this Kubernetes workload identity and must use their
+separately configured credentials until external workload federation is specified.
+
+**Authorization ceiling.** A daemon token is a distinct `plugin:<cluster>/<name>`
+principal. Its permissions are evaluated against the current Plugin's
+`spec.access.workload.permissions`, not inferred from a user, delegated declaration, or
+default role. The server applies these rules at every authorization point, including lists,
+event filtering, and streams, with ordinary user RBAC either enabled or disabled. The proxy
+rejects the token:
+
+| Request | Autonomous plugin rule |
+|---|---|
+| Declared `read` or `read-events` on a known, non-sensitive resource | Automatically allowed within the Plugin's cluster; no extra administrator grant is needed. `read` and `read-events` are separate actions. |
+| `read` on `platform-events` | Requires both the declaration and an explicit administrator grant for this exact plugin principal. Login and logout events contain personal data. |
+| Any write or other action, any access to `secrets`, or `read-connection` | Never allowed, even if declared or granted by policy. This includes create-from-preset, `use`, mutation through action endpoints, and writes to every resource, not just spec 001 resources. |
+| Undeclared, unknown, or unclassified resource/action | Denied. New resources and endpoints must be classified before daemon access is enabled. |
+
+`spec.access.workload.permissions` lists resource/action pairs, not object patterns: an automatic grant
+is cluster-wide for that resource, including its namespaces. Lists and streams filter
+each object or event through the same ceiling; a cross-cluster request cannot return
+another cluster's data. Endpoints that expose Secrets or connection credentials cannot
+be made accessible by labeling their operation `read` on another resource. Default roles,
+wildcard grants, or a permissive/disabled user RBAC switch never bypass the ceiling.
+Each request uses the current declaration. Empty permissions mean no autonomous API access.
+The unauthenticated token exchange is the bootstrap exception; it does not authorize an
+API operation with the resulting JWT.
+
+For the sensitive event grant, the policy must contain an explicit, direct
+`platform-events:read` grant for the exact plugin subject, for example:
+
+```csv
+p, plugin:main/audit, platform-events, read, *
+```
+
+Default roles, implicit `everest:authenticated` membership, and wildcard
+resource/action rules do not count as this explicit grant. The check remains active
+even when user RBAC is disabled, fails closed if policy cannot be evaluated, and takes
+effect on subsequent requests and event filtering. Administrators must restrict who can
+create or change Plugin declarations: declaring a read permission grants it to that
+plugin without another policy change. Delegated user credentials for interactive backend
+requests (§10.2) are separate and do not inherit this daemon-only ceiling.
+
+**Validation.** Test both user-RBAC modes with declared and undeclared reads, per-object
+list/event filtering, and another cluster's objects. Exercise the explicit
+`platform-events` grant, its removal, default/admin roles and wildcard rules. For every
+current resource and action, including `instances`, `secrets`, `read-connection`, and
+`create-from-preset`, verify forbidden or unknown operations fail closed; an Instance
+create must be denied. Test that delegated declarations never grant workload access, the
+proxy rejects both plugin token types, action endpoints, token expiry on streams, and
+disable/re-enable, permission changes, UID replacement, and failed identity lookups.
 
 **Why not just call the kube API directly?** A daemon could `watch` CRs natively from inside the cluster. We deliberately route everything through the OpenEverest API so:
 
-- Plugins remain portable (work the same way against in-cluster and remote-SaaS OpenEverest deployments).
+- In-cluster plugins use a common API instead of relying on the database operators' APIs.
 - The audit trail is centralised.
-- The hard "no writes to spec-001 resources" guarantee can be enforced uniformly.
+- The daemon's API authorization ceiling can be enforced uniformly.
 
-**Lifecycle.** When an `InstalledExtension` for a plugin that behaves as a daemon reaches `Ready`, the host (in a future Phase 3 implementation):
-
-1. Generates the service token and writes it to the projected `Secret`.
-2. Ensures the backend `Deployment` has at least one replica.
-3. Polls `healthPath` to track liveness; surfaces status on the `InstalledExtension` as the `TokenIssued` / `BackendReachable` conditions.
-4. On `InstalledExtension` deletion, scales to zero and revokes the token.
+**Lifecycle.** The plugin chart owns its Deployment and ServiceAccount; the daemon
+obtains and renews its own access JWT by exchanging the rotating projected token.
+Removing or disabling the Plugin or changing its binding rejects subsequent requests as
+described in spec 005. Removing an `InstalledExtension` alone is not a revocation
+primitive: if the Plugin remains enabled, it remains the identity anchor.
 
 ### 10.5 Event stream
 
@@ -874,7 +981,7 @@ Events are sourced from two mechanisms:
 }
 ```
 
-**Authentication.** The stream is authenticated like any other `/v1` endpoint — a daemon plugin uses its service token (§10.4); a user-facing tool uses the user's session token. The events the client receives are filtered by the token's permissions (the user's accessible namespaces, or the daemon token's declared scope).
+**Authentication.** The stream is authenticated like any other `/v1` endpoint — a daemon plugin uses its workload access JWT (§10.4); a user-facing tool uses the user's session token. Events are filtered by the current permissions. Daemon streams close no later than token expiry; the client exchanges a fresh projected token and reconnects.
 
 **Why pull and not push?** A push model requires the host to track which events have been delivered to which plugin, manage retry queues, and persist state across restarts. By pulling, the plugin owns its cursor and the host stays stateless. This mirrors how Kubernetes itself exposes change streams and how every kube controller already handles restarts.
 
@@ -917,7 +1024,7 @@ The host does not:
 
 Trust is anchored at the **plugin hub**: only signed, curated bundles are allowed to install. A plugin whose chart asks for unreasonable RBAC is rejected at hub-vetting time, not at runtime by the host. Unsigned or untrusted plugins are refused at install time (see the hub design — out of scope for this section).
 
-Note: the daemon service-token denylist in §10.4 — which blocks plugin tokens from writing spec-001 resources via `/v1` — is a separate guarantee and remains in force. It governs API calls to OpenEverest, not direct Kubernetes API calls.
+Note: the workload API ceiling in §10.4 is a separate guarantee. It governs API calls to OpenEverest, not direct Kubernetes API calls.
 
 #### Example chart layout
 
@@ -1152,9 +1259,9 @@ Kubernetes cluster**, not per Everest namespace.
 
 ### 11.3 Defense in depth
 
-Even if a plugin backend attempts to call OpenEverest APIs directly, it can only act under the user identity carried in the JWT, which is bound to that user's existing RBAC policy. A plugin cannot read resources the user cannot read, and cannot mutate resources the user cannot mutate.
+Even if a plugin backend attempts to call OpenEverest APIs directly, it can only act under the delegated token (§10.2), which is bound to that user's existing RBAC policy and to `spec.access.delegated.permissions`. A plugin cannot read resources the user cannot read, cannot mutate resources the user cannot mutate, and cannot reach resources it did not declare. It never holds the user's session token.
 
-For **daemon mode**, the autonomous plugin service token (§10.4) is bound to the declared `spec.permissions` and to the plugin name — it is not a user identity. It cannot be used to assume a user's privileges, and it is unconditionally denied write access to spec-001 resources. The token is rotated automatically and revoked on `InstalledExtension` deletion.
+For **daemon mode**, the autonomous workload token (§10.4) is bound to the Plugin and its workload — it is not a user identity. `spec.access.workload.permissions` and the hard ceiling apply independently of user RBAC; writes, Secrets and `read-connection` are never allowed.
 
 ## 12. `everestctl` Integration
 
@@ -1232,12 +1339,12 @@ The `--from-tar` flag pushes images into the in-cluster registry if one is confi
 | Plugin tampering with the shared runtime | The React runtime the host shares through the import map (`window.__EVEREST_PLUGIN_RUNTIME__`) is frozen and non-writable, so one plugin cannot swap React for the others. This is a robustness measure, not a security boundary: plugin code still runs with the user's full session, so trust is anchored at install time (admin-only install, curated catalog, and later bundle signing / SRI). |
 | Style interference between plugins and the host | Each plugin styles through its own Emotion cache (unique `cacheKey`, §9.4) and may not inject global CSS or write to `:root` (§8.1). |
 | Credential exfiltration | Plugin backends never receive raw DB credentials; only short-lived, scoped JWTs. DB connection details brokered on-demand via `/v1/databases/{id}/connection-details`. |
-| Privilege escalation | All plugin API calls re-checked against the acting user's own RBAC. Plugin cannot escalate beyond the user's permissions. |
-| In-cluster lateral movement | Plugin backend runs in its own `ServiceAccount` with a minimal `Role` auto-generated from `spec.permissions`. `NetworkPolicy` restricts egress to declared endpoints only. |
+| Privilege escalation | Delegated calls are bounded by the user; autonomous daemon calls are bounded by the Plugin declaration and the §10.4 ceiling. |
+| In-cluster lateral movement | The chart ships the backend's dedicated `ServiceAccount` and Kubernetes RBAC; OpenEverest API permissions do not generate Kubernetes roles. Control access to the account and its tokens as described in spec 005 §4.12. |
 | Supply chain | Manifest must include OCI image digests. Host verifies cosign signatures when `spec.signatureVerification: true` is set on the cluster. |
 | Secrets in manifests | Credentials for external backends are stored exclusively in `Secret` resources, never in the `Plugin` CR itself. |
 | Admin-only install | Creating a `Plugin` CR and the corresponding `InstalledExtension` requires cluster-admin RBAC. Per-cluster access for end users is granted via Everest RBAC (`use` on the `plugins` resource for `{cluster}/{name}`, §11.2); regular users only get `use` on the specific plugin/cluster combinations the admin allows. |
-| Daemon token theft | Plugin service token is mounted via a projected `Secret` (short-lived, auto-rotated, default TTL 24 h). Token is bound to plugin name + declared permissions, never a user identity, and revoked on `InstalledExtension` deletion. |
+| Plugin token theft | Delegated tokens last at most 5 minutes and are revoked with their parent session. Workload JWTs are short-lived, kept in memory, and bound to the live Plugin and workload binding. Both are rejected on the plugin proxy (§10.2, §10.4 and spec 005 §4.12). |
 | Forged events | The event stream is delivered over the plugin's authenticated HTTPS connection to OpenEverest — there is no inbound push the plugin needs to validate. |
 | Event-driven privilege escalation | Events are informational only — they do not authorise the plugin to perform any action. Any follow-up API call still goes through normal RBAC checks. |
 | Slow event consumer / DoS on host | Per-connection bounded buffer; slow consumers are dropped and reconnect with `since=`. No unbounded queue grows in the host. |
@@ -1259,7 +1366,7 @@ graph TB
         RBAC[RBAC Engine\nCasbin]
         Proxy[Plugin Proxy]
         EventStream[GET /v1/events\nSSE over kube watch\nstateless]
-        TokenSvc[Plugin Token Service\nautonomous identities]
+        TokenSvc["API token exchange\nautonomous identities"]
         PluginAPI["GET /v1/clusters/{cluster}/plugins\nGET /v1/clusters/{cluster}/plugin-context\nGET /v1/databases/{id}/connection-details"]
     end
 
@@ -1286,8 +1393,9 @@ graph TB
     InCluster -->|5. call back with JWT| PluginAPI
     Daemon -->|GET /v1/events?since=rv\nheld-open SSE| EventStream
     EventStream -->|kube watch| PluginCR
-    TokenSvc -->|projected Secret\nplugin service token| Daemon
-    Daemon -->|API calls with service token| API
+    Daemon -->|projected SA token exchange| TokenSvc
+    TokenSvc -->|short-lived access JWT| Daemon
+    Daemon -->|API calls with access JWT| API
     API --> PluginCR
     API --> PIcr
     API --> Secret
@@ -1315,7 +1423,7 @@ graph TB
    Single model with optional parts. A plugin that sets only `frontend` is a UI-only extension. One that sets only `backend` (with no `frontend`) is a headless integration or CLI tool. A full plugin sets both. `everestctl` already handles all cases.
 
 5. **Can a plugin interact with spec 001 resources (`DatabaseCluster`, `Instance`)?**
-   Read-only, via the OpenEverest API only. Plugins may `GET` cluster and instance resources through `/v1/...`; they may not call the Kubernetes API directly and may not mutate spec 001 resources.
+   Delegated requests can do only what both the user and `spec.access.delegated.permissions` allow (§10.2). Autonomous daemon identities can read declared resources through the OpenEverest API but cannot mutate them (§10.4). Infrastructure plugins may also use their chart-provided Kubernetes RBAC (§10.7); the OpenEverest API ceiling does not replace that separate trust boundary.
 
 6. **Is dynamic JS module loading viable for OpenEverest's frontend?**
    Yes. ESM dynamic `import()` is supported by all modern browsers. Import maps handle shared dependency deduplication. The React shell already uses Vite; the ESM loader is a natural extension. (See §9 for details.)
@@ -1327,7 +1435,7 @@ graph TB
    SemVer on the plugin; `spec.compatibleHostVersions` semver range in the manifest; host enforces the range at install time and again when the UI loads the bundle, together with `spec.compatibleUiContractVersions` (§9.5). Plugins upgrade independently via `everestctl extension upgrade`, and bundle their own MUI so host UI upgrades don't force a plugin rebuild (§8.1).
 
 9. **Are there categories of plugins we would explicitly disallow?**
-   Yes: plugins may not write to `DatabaseCluster`, `Instance`, `Provider`, or any other spec 001 CRs. The RBAC policy for the auto-generated plugin `ServiceAccount` excludes `create`, `update`, `patch`, and `delete` verbs on those resource types unconditionally. The same denylist applies to the daemon plugin service token (§10.4) regardless of what the manifest declares.
+   Autonomous daemon identities cannot write any OpenEverest resource or access Secrets or connection credentials, irrespective of declarations or policy (§10.4). This is an API authorization ceiling, not a Kubernetes Role generated by the host. Delegated user requests are separate (§10.2).
 
 10. **Air-gapped / regulated environments?**
     Supported via `everestctl extension export` / `--from-tar`. Images pushed to the in-cluster registry; no internet egress required after initial export.
@@ -1360,12 +1468,12 @@ Deliver the minimal complete path for a plugin author to ship a UI page.
 
 Unlocks the metering / billing / audit / external-sync class of plugins.
 
-- Plugin token service — mint, mount, and rotate autonomous service tokens.
-- Daemon mode: host-managed `Deployment` lifecycle, health tracking, status conditions on `InstalledExtension`.
+- Workload token exchange and live identity checks (spec 005 §4.12).
+- Daemon mode: chart-managed `Deployment`, projected ServiceAccount token and in-memory access-token renewal.
 - `GET /v1/events` SSE endpoint backed by a kube watch on the relevant CRs (`DatabaseCluster`, `Instance`, `Backup`, `Restore`).
 - Event normaliser: maps kube watch events into the plugin-facing schema (§10.5).
 - SDK helpers for the snapshot-then-watch restart pattern (§10.6).
-- Hard denylist on writes to spec-001 resources from daemon tokens.
+- Fail-closed autonomous daemon authorization ceiling (§10.4).
 - **No event store, no delivery worker, no DLQ in the host.** State lives in etcd; cursor lives in the plugin.
 
 ### Phase 4 — Infrastructure plugins & form extension points
@@ -1382,7 +1490,7 @@ Unlocks the metering / billing / audit / external-sync class of plugins.
 - `everestctl extension run` shellout for CLI extensions.
 - OCI artifact packaging: `everestctl extension export` / `--from-tar`.
 - Bundle SRI verification + optional cosign signature check.
-- Auto-generated `ServiceAccount` + `Role` + `NetworkPolicy` for backend pods.
+- Chart-managed `ServiceAccount`, Kubernetes roles and network policy for backend pods.
 
 ### Phase 6 — Stateful plugins & plugin CRDs
 
