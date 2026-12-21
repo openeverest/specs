@@ -3,7 +3,7 @@
 *   **Status:** Draft
 *   **Authors:** @spron-in
 *   **Created:** 2026-04-09
-*   **Last Updated:** 2026-12-03 (plugin API access: separate delegated and workload declarations, the delegated user token, workload identity, and their authorization ceilings, §7.1, §10.1–10.4, §11.3). 2026-09-28
+*   **Last Updated:** 2026-12-21 (only assets declared on the Plugin CR load without `api.fetch`; recipe for the rest, §9.2, §9.3). 2026-12-03 (plugin API access: separate delegated and workload declarations, the delegated user token, workload identity, and their authorization ceilings, §7.1, §10.1–10.4, §11.3). 2026-09-28
 *   **Related Issues:** [openeverest#2661](https://github.com/openeverest/openeverest/issues/2661) (plugin UI design), [openeverest#3076](https://github.com/openeverest/openeverest/pull/3076) (implementation)
 *   **Related specs:** [001 — Modular core / Provider plugins](./001-plugins-architecture.md)
 
@@ -487,8 +487,10 @@ api.registerExtension({
 });
 
 // Proxy base path for this plugin, injected by the host:
-// `/v1/clusters/{cluster}/plugins/{pluginName}`. Build backend and bundle-asset
-// (e.g. icon) URLs from this — never reconstruct the path by hand.
+// `/v1/clusters/{cluster}/plugins/{pluginName}`. Never reconstruct the path by
+// hand. A file declared on the Plugin CR (bundle, `spec.icon`, extension-point
+// icons) can be used as `${basePath}/<file>` in `<img>`/`<link>`/`import()`;
+// any other path needs the session token, which only `fetch` sends (§9.3).
 basePath: string
 
 // Hooks — bridge to the host's React context
@@ -626,9 +628,16 @@ export default defineConfig(({ command }) => ({
   Import third-party CSS with `?inline` and render it as
   `<style nonce={api.cssNonce}>` inside the plugin tree (scoped selectors only,
   §8.1).
-- **Static assets** (images, icons). Serve them from the plugin backend and
-  reference them via `api.basePath` (e.g. `${api.basePath}/icon.png`), or
-  inline them as `data:` URIs.
+- **Static assets** (images, icons). The proxy serves a file without a login
+  only if the `Plugin` CR declares it: the frontend bundle, `spec.icon` and the
+  extension-point icons (§10.1). Those can be referenced as
+  `${api.basePath}/<file>` in `<img>`, `<link>` and `import()`. Every other path
+  under `api.basePath` needs the session token, which only `api.fetch` sends,
+  so a plain `<img>`, `<link>` or `import()` on it gets 401. Load such a file
+  with `api.fetch` and inline it as a `data:` URI, or bundle it into the plugin.
+  `blob:` URLs (`URL.createObjectURL`) do not work for images: `img-src` allows
+  only `'self'` and `data:`. For CSS, fetch the text and render it in
+  `<style nonce={api.cssNonce}>`.
 
 **Browser constraints (host Content Security Policy):**
 
@@ -637,7 +646,7 @@ export default defineConfig(({ command }) => ({
 | `script-src` | `'self'` + nonce | No `eval` / `new Function`, no inline `<script>`, no scripts from other origins. |
 | `style-src` | `'self'` + nonce | Every `<style>` the plugin injects needs `api.cssNonce`; `PluginThemeProvider` passes it to Emotion. |
 | `connect-src` | `'self'` (+ the OIDC issuer) | The browser can only call the host. Use `api.fetch` for the plugin backend; external APIs are called from the backend. |
-| `img-src`, `font-src` | `'self'` `data:` | Images and fonts only from the host origin (via `api.basePath`) or `data:` URIs. |
+| `img-src`, `font-src` | `'self'` `data:` | Images and fonts only from the host origin (declared assets via `api.basePath`, see "Static assets" above) or `data:` URIs. No `blob:`. |
 
 The host also sends `Cross-Origin-Embedder-Policy: require-corp` and
 `Cross-Origin-Resource-Policy: same-origin`, so cross-origin resources are
