@@ -4,7 +4,7 @@
 *   **Authors:** @recharte
 *   **Created:** 2026-12-23
 *   **Last Updated:** 2026-12-23
-*   **Related Issues:** openeverest/openeverest#3988, openeverest/openeverest#3546, openeverest/openeverest#3480, openeverest/openeverest#3359, openeverest/openeverest#3362, openeverest/openeverest#3996, openeverest/provider-sdk#95, openeverest/provider-percona-server-mysql#14
+*   **Related Issues:** openeverest/openeverest#4075 (tracking), openeverest/openeverest#3988, openeverest/openeverest#3546, openeverest/openeverest#3480, openeverest/openeverest#3359, openeverest/openeverest#3362, openeverest/openeverest#3996, openeverest/provider-sdk#95, openeverest/provider-percona-server-mysql#14
 
 ---
 
