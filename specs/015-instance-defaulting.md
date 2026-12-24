@@ -3,7 +3,7 @@
 *   **Status:** Draft
 *   **Authors:** @recharte
 *   **Created:** 2026-12-23
-*   **Last Updated:** 2026-12-23
+*   **Last Updated:** 2026-12-24
 *   **Related Issues:** openeverest/openeverest#4075 (tracking), openeverest/openeverest#3988, openeverest/openeverest#3546, openeverest/openeverest#3480, openeverest/openeverest#3359, openeverest/openeverest#3362, openeverest/openeverest#3996, openeverest/provider-sdk#95, openeverest/provider-percona-server-mysql#14
 
 ---
@@ -270,7 +270,7 @@ Sources: `openeverest@v1.x` `ui/.../cluster-form/resources/constants.ts` and the
 | | proxy type | none, required / haproxy | `haproxy` ✗ Go fallback, not required | v1 |
 | | proxy replicas | 2 / 2 | 3 ✗ | v1 (= engine replicas) |
 | | HAProxy CPU / memory | 200m, 256Mi / 0.2, 0.25Gi | 200m / 200Mi ✗ | v1 |
-| | ProxySQL CPU / memory, storage | 200m, 256Mi, 2Gi | 600m / 1Gi ✗, 2Gi | v1 |
+| | ProxySQL CPU / memory, storage | 200m, 256Mi, 2Gi | no own default: the proxy default is HAProxy's; `Validate` requires limits ≥ 600m / 1Gi when `proxy.type: proxysql` ✗; storage 2Gi | v1 sizes; one default per component |
 | PG | engine replicas | none, required / 2 | 2 ✗ Go fallback, not required | v1 UI |
 | | engine CPU / memory | — / — | 1 / 2Gi ✗ | v1 |
 | | engine storage | 1Gi / 25Gi | 25Gi ✗ | v1 |
@@ -282,13 +282,17 @@ Sources: `openeverest@v1.x` `ui/.../cluster-form/resources/constants.ts` and the
 | | engine storage | none (operator) / 25Gi | 25Gi ✗ | v1 MySQL |
 | | proxy type, async / GR | haproxy / haproxy; **router** / **haproxy** | `haproxy` / `router` ✗ GR UI | v1 / Go and MySQL's native router for GR |
 | | proxy replicas | 2 / 2 | 3 ✗ | v1 MySQL (= engine replicas) |
-| | proxy CPU / memory | — / — | HAProxy 200m / 200Mi ✗; Router: development floor ✗ | v1 MySQL / no v1 value |
+| | proxy CPU / memory | — / — | per topology, the default type's value: async 200m / 200Mi (HAProxy), groupReplication 200m / 256Mi (Router) ✗; `Validate` requires memory ≥ 256Mi when `proxy.type: router` | v1 MySQL / Percona sample CR; one default per component |
 | | orchestrator replicas | 3 / 3 | 3 | — |
 | Valkey (no v1) | default topology | replication (Go) / cluster (CLI, UI) | `replication` ✗ | Go, simplest shape |
 | | engine replicas (per shard) | **0** / **1** | 1 ✗ Go | development floor with one replica |
 | | engine CPU / memory | — / 1, 2Gi | 1 / 2Gi ✗ Go fallback | UI |
 | | engine storage | **none: ephemeral** / 10Gi | 10Gi ✗ | an unset value must not lose data on restart |
 | | `numShards` (cluster) | 3 / 3 | 3 (+ schema `default`) | — |
+
+**No default depends on another field.** A component has one `resources` default per topology, whatever its proxy type or version; a variant that needs more is a `Validate` minimum (decided 2026-12-24). Type- or size-dependent Go fallbacks could not be reproduced by 2.1's declared defaults.
+
+**Existing Instances pick up the GA values** on upgrade where they left a field unset (decided 2026-12-24: acceptable before GA, announced in each provider's release notes, with "set the value explicitly before upgrading to keep it"). Exceptions where the change cannot be applied: a larger PVC needs a StorageClass with `allowVolumeExpansion`; Valkey Instances created without storage keep running without a volume, because the operator refuses to add persistence to an existing cluster (v2.1 needs a plan for them).
 
 **Also part of G3, per provider**
 
