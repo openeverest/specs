@@ -99,7 +99,7 @@ The test for 2 and 3 is the Kubernetes API conventions' "works well for most use
 ### 4.3 Instance contract
 
 * **`Storage.Size` stays a plain `resource.Quantity`** (`json:"size"`), required inside `Storage`, with a CEL rule `> 0`. #4094's pointer is reverted: it existed only so the size could be defaulted. Per the ratcheting experiment, a stored `storage` without a size stays editable as long as `storage` itself is unchanged; editing `storage` requires adding the size.
-* **`spec.topology.type` is immutable once set**, rule on `InstanceSpec` (so removing the whole `spec.topology` is caught too): `!has(oldSelf.topology) || (has(self.topology) && self.topology.type == oldSelf.topology.type)`.
+* **`spec.topology.type` is immutable once set**, rule on `InstanceSpec` (so removing the whole `spec.topology` is caught too): `!has(oldSelf.topology) || !has(oldSelf.topology.type) || size(oldSelf.topology.type) == 0 || (has(self.topology) && has(self.topology.type) && self.topology.type == oldSelf.topology.type)`. The `has()` guards keep a stored `topology: {}` from erroring, and a stored `type: ""` counts as unset, as for `components[*].type`.
 * **`components[*].type`** has `MinLength=1` and may not be removed once set; a stored `type: ""` counts as unset, so typed clients, which omit empty strings, can still update the Instance.
 * **Removal bans** by CEL transition rules on `ComponentSpec`: `replicas` and `storage` may not be removed once set (`!has(oldSelf.x) || has(self.x)`). CEL runs inside the apiserver, so the guard is never down. `resources`, `schedulingPolicy`, `service`, map keys (`nodeSelector`) and list items (`tolerations`) can be removed freely.
 * **`storage.storageClass` is immutable once set:** a PVC's class cannot change.
