@@ -1,0 +1,354 @@
+# Instance Defaulting: Who Owns a Missing Value
+
+*   **Status:** Draft
+*   **Authors:** @recharte
+*   **Created:** 2026-12-23
+*   **Last Updated:** 2026-12-24
+*   **Related Issues:** openeverest/openeverest#4075 (tracking), openeverest/openeverest#3988, openeverest/openeverest#3546, openeverest/openeverest#3480, openeverest/openeverest#3359, openeverest/openeverest#3362, openeverest/openeverest#3996, openeverest/openeverest#4094, openeverest/openeverest#4099, openeverest/provider-sdk#95, openeverest/provider-percona-server-mysql#14
+
+---
+
+## 1. Summary
+
+The server defaults a value only if it "works well for most users", in the words of the Kubernetes API conventions. **Shape** passes that test: the topology, replica counts, the proxy type, the shard count and the components that are unsafe to omit get one frozen, documented default per provider. So do internal sizes that don't depend on the workload, such as a sidecar's resources, which are documented provider constants. **Capacity chosen for the user's workload is never server-defaulted** (D-7): the engine's `storage.size` is required, and absent `resources` means no requests or limits, as in v1 and in Kubernetes itself. Zero-config comes from the clients: each provider ships a **default preset** per topology, which the CLI and the UI pre-select and write explicitly into the Instance, so what runs is always in `spec`. Private Go fallbacks for capacity, `firstTopology` guessing and duplicated uiSchema size defaults go away. This fixes `everestctl instance create --provider X` (#3988), gives every Instance an explicit topology (#3546), and removes a class of bugs where the UI, the CLI, `kubectl` and the provider each picked a different "default" database. Everything that shapes the GA API lands **before v2.0.0 GA** (§4.12); what remains for **v2.1** is small.
+
+## 2. Motivation
+
+**The status quo is "providers handle missing values themselves", and it has measurably failed** (all verified on `main`, 2026-12-21):
+
+| Value | Where the "default" lives today | Result |
+|---|---|---|
+| PSMDB `numShards` | schema `default: 2`, Go `defaultNumShards = 2`, uiSchema `defaultValue: 1` | UI-created sharded cluster gets 1 shard, `kubectl`-created gets 2 |
+| PSMDB engine storage | Go fallback 10Gi, uiSchema/preset 25Gi, `Validate` requires it anyway | three answers, one of them unreachable |
+| Percona PostgreSQL storage | Go fallback 1Gi, UI 25Gi | `kubectl` minimal manifest silently gets 1Gi |
+| PXC engine storage | Go fallback 6Gi, UI 100Gi | same |
+| Valkey topology | runtime treats anything but `cluster` as `replication`; CLI picks `cluster` (alphabetical) | CLI and runtime disagree (#3546) |
+| Valkey `tls.mode` | schema default, uiSchema, Go | "immutable after create" is unenforceable on an absent value |
+| Required components | nothing fills them; `checkCatalog` rejects when topology is set | every provider fails `everestctl instance create --provider X` (#3988) |
+
+Further harms from #3546: validation is skipped without a topology; mistakes like `topology.type: replicaset` were silently accepted; the UI edit modal writes wrong values without a known topology; a provider release changing an implicit default silently moves running Instances. Implicit defaults also cannot be previewed, cannot be shown by the UI overview, and drift across provider releases — for a database, where storage cannot shrink and replicas are data-bearing members, that drift is dangerous.
+
+Rounds 1–7 of this design answered with server-side defaults for everything, capacity included. The code review of the resulting PRs traced nearly every serious finding back to the capacity defaults: resize loops on StorageClasses that can't expand, OOM kills from newly imposed limits, restarts on upgrade, a value freeze forever, and a `Storage.Size` pointer whose nil value panics at 45 provider call sites. D-7 records the reversal.
+
+## 3. Goals & Non-Goals
+
+**Goals**
+* One doctrine for every value that changes what runs: required, a frozen shape default, a documented absence, or a client suggestion written into `spec`. No hidden numbers.
+* Zero-config through the clients: `everestctl instance create --provider X` and the UI wizard create a working Instance with no input, from the provider's default preset, and show what they chose.
+* A bare `kubectl` manifest without `storage.size` is rejected with an error naming the path; with one, it works.
+* Capacity is always visible in `spec`, because a person or a client wrote it there.
+* A provider release never changes a running Instance through a default, and never rejects a stored Instance that the previous release accepted (§4.6).
+* No user-set value is ever changed or dropped silently on update.
+* GitOps-safe: re-applying a manifest (SSA, client-side apply, replace) never conflicts, drifts or fails.
+
+**Non-Goals**
+* Server-side capacity defaults (D-7).
+* Admin-enforced defaults on `kubectl` users: LimitRange or Kyverno serve them today (§4.8).
+* Computed defaults that depend on other values or on the cluster.
+* MutatingAdmissionPolicy as a mechanism — a possible target once the supported Kubernetes floor reaches 1.36.
+
+## 4. Proposed Solution / Design
+
+### 4.1 Doctrine — "works well for most users"
+
+For each provider and topology, every field that changes what runs is exactly one of:
+
+1. **Required (R)** — an Instance without it is rejected, with a message naming the path.
+2. **Shape default** — one frozen value per provider and topology, documented, the same in every source (Go, schema `default`, uiSchema, `defaults:` block). The provider applies it when the field is absent. Whether 2.1 also persists it into the Instance is decided in the 2.1 revision (§4.12).
+3. **Documented absence (A)** — absence has one stable meaning that never changes between provider releases. A **documented constant** is the case where that meaning is a fixed internal size.
+4. **Client suggestion (C)** — a value the CLI, the UI or a preset proposes and writes explicitly into the Instance. The server never sees it as a default.
+
+The test for 2 and 3 is the Kubernetes API conventions' "works well for most users". Capacity that depends on the user's data or load fails it; shape, and internal sizes that don't depend on the workload, pass it.
+
+**Classification**
+
+| Field | Class | Notes |
+|---|---|---|
+| Engine `storage.size` | **R** | Required inside `Storage` in the CRD, with `> 0` (§4.3). The provider's `Validate` requires the engine to have `storage`. |
+| PSMDB configServer `storage.size` | **R** | |
+| PSMDB hidden `storage` | **A**, follows the engine | |
+| ProxySQL and other internal volumes | **A**, a documented provider constant | PXC ProxySQL: 2Gi |
+| Valkey `storage` | **A**, ephemeral | the operator's native mode; persistence is opt-in by setting a size |
+| `storage.storageClass` | **A**, the cluster default | immutable once set |
+| Engine and proxy `resources` | **A**, no requests or limits; `{}` is the same as absent | clients fill sizing from presets (C) |
+| Sidecar `resources` (exporter, backup agent) | **A**, a documented provider constant, limits only | PSMDB backup agent: 300m / 1G |
+| `replicas`, `numShards`, proxy type, components unsafe to omit | shape default, frozen | the `replicas` removal ban stays |
+| `topology.type` | shape default (`defaultTopology`), immutable once set | |
+| `spec.version` | default, persisted at create (phase 2, §4.10) | |
+| `service` | **A** | the CRD's static `serviceType: ClusterIP` stays |
+| `schedulingPolicy` | **A**, the provider's documented placement (preferred anti-affinity) | `{}` means none |
+
+**Rules for `resources`** (round 7, kept):
+* When `resources` is set on a data-bearing component (mongod, PSMDB configServer, mysqld, postgres, valkey), `Validate` requires `limits.memory`, because these engines size their caches from memory; the message says that `resources` is replaced as a whole. CPU limits are never required. Proxies are exempt. Admission may warn when a data-bearing engine runs with no memory limit.
+* `requests <= limits` on every component, in each provider's `Validate`.
+* Presets and documented constants set `limits` only; Kubernetes copies a missing request from its limit.
+
+**Which components a minimal Instance gets.** A component is optional only if leaving it out is a safe, documented configuration. When an operator treats a component's absence as unsafe, the component is deployed when absent, as if `{}`; opting out needs an explicit `replicas: 0`, which gets an admission warning. Today only PS MySQL is affected: `proxy` in both topologies and `orchestrator` in async. Percona's `unsafeFlags.proxy` / `unsafeFlags.orchestrator` are set only for the explicit opt-out.
+
+**`service`:** its absence already has a provider-defined meaning (PS MySQL: not exposed, `engine_config.go:59-68`), and its children are values. Providers never default anything under it; the only default there is the CRD's static `serviceType: ClusterIP`, the same in every release.
+
+`Sync` reads only `spec`, plus the frozen shape defaults and documented constants. The one exception is the legacy path for pre-GA Instances without a size (§4.9).
+
+### 4.2 Provider contract (core `api/core/v1alpha1`)
+
+* **`ProviderSpec.defaultTopology`** (string), with CEL `!has(self.defaultTopology) || self.defaultTopology in self.topologies`. provider-sdk requires it when a provider has more than one topology.
+* **Shape defaults are published** as JSON-Schema `default` keywords in `topologies[t].components[c].supportedFields` and in the `parametersSchema`s, and authored in the `topology.yaml` `defaults:` block, which carries shape only (no capacity, no `storageClass`, no `version`/`image`). A per-provider test asserts that every source agrees.
+* **Documented absences and constants** are written in the provider's README and in the schema descriptions.
+* **The default preset.** Each provider ships, in its chart, one `ClusterInstancePreset` per topology, labelled `openeverest.io/default-preset: "true"`, with v1's `small` values (§4.13). A default preset must set `spec.topology.type`; the chart fails to render without it, or with two defaults for one topology. A label needs no new CRD field before GA; a Provider CR field can replace it later.
+
+### 4.3 Instance contract
+
+* **`Storage.Size` stays a plain `resource.Quantity`** (`json:"size"`), required inside `Storage`, with a CEL rule `> 0`. #4094's pointer is reverted: it existed only so the size could be defaulted. Per the ratcheting experiment, a stored `storage` without a size stays editable as long as `storage` itself is unchanged; editing `storage` requires adding the size.
+* **`spec.topology.type` is immutable once set**, rule on `InstanceSpec` (so removing the whole `spec.topology` is caught too): `!has(oldSelf.topology) || !has(oldSelf.topology.type) || size(oldSelf.topology.type) == 0 || (has(self.topology) && has(self.topology.type) && self.topology.type == oldSelf.topology.type)`. The `has()` guards keep a stored `topology: {}` from erroring, and a stored `type: ""` counts as unset, as for `components[*].type`. A CRD rule cannot stop an Instance stored without a topology from later being given a type other than the one the provider has been running, because CEL cannot read the Provider; provider-runtime's webhook refuses a first-time `topology.type` other than `defaultTopology` (openeverest/openeverest#4116).
+* **`components[*].type`** has `MinLength=1` and may not be removed once set; a stored `type: ""` counts as unset, so typed clients, which omit empty strings, can still update the Instance.
+* **Removal bans** by CEL transition rules on `ComponentSpec`: `replicas` and `storage` may not be removed once set (`!has(oldSelf.x) || has(self.x)`). CEL runs inside the apiserver, so the guard is never down. `resources`, `schedulingPolicy`, `service`, map keys (`nodeSelector`) and list items (`tolerations`) can be removed freely.
+* **`storage.storageClass` is immutable once set:** a PVC's class cannot change.
+* **A write that changes a component's `type` is exempt from the storage rules**, so a proxy switch from ProxySQL to HAProxy can drop the dead `proxy.storage`. The storage rules therefore sit on `ComponentSpec`, where they can see `type`.
+* **`resources` and `schedulingPolicy` are `+structType=atomic`**, so server-side apply owns each group as a unit and `{}` survives apply.
+* **Presets carry no transition rules.** `InstancePreset` and `ClusterInstancePreset` embed `InstanceSpec`, but a preset has nothing running to protect and Helm removes fields from it on upgrade. `make gen` strips every `oldSelf` rule from the two preset CRDs, and a test asserts that none remains.
+* **Messages are static and neutral** (`messageExpression` exceeds the CRD cost budget): "may not be removed once set", and for `storageClass` "may not be changed once set". Each rule sets `fieldPath` (`.replicas`, `.storage`, `.type`, `.storage.storageClass`, `.size`) and `reason: FieldValueForbidden`, so the error names the field and a client can show it on the right input.
+* **`status.components[].storage.size`** reports the size the component's volumes actually have: the smallest across its pods, since a resize can be partly done. Providers already read it for the shrink check (§4.13) and publish it through a provider-runtime helper. Clients read it instead of parsing condition messages: the form pre-fills a missing size from it and compares the shrink rule against it, and the overview shows a pending resize ("10Gi, 25Gi requested"). It is an additive status field, but both flows exist at GA, so it lands before GA (G6).
+* envtest covers every rule under Update, server-side apply and merge patch.
+
+### 4.4 Superseded: server-side defaulting machinery
+
+Rounds 1–7 designed a core mutating webhook that persisted provider-declared defaults, capacity included: a pure `Default()` function, a granularity table (atomic `resources`, per-leaf `storage`, sibling injection), managedFields carry-over for server-filled values, a nudge backstop, a provider-runtime sync gate (`DefaultsPending`), a defaultable / follows-absence classification of every core-typed group, and a freeze of capacity values. All of it existed to persist *capacity* defaults without silently moving databases. With capacity out (D-7), it is superseded. What may remain in 2.1 is listed in §4.12.
+
+### 4.5 Create and update semantics
+
+| Action | Result |
+|---|---|
+| Manifest without `storage` on the engine, or without `storage.size` | rejected, naming the path (CRD for a missing size; provider `Validate` for a missing `storage`) |
+| Manifest from the CLI, the UI or a default preset | every capacity value explicit; shape defaults applied by the provider |
+| Same manifest re-applied, or replaced | no change |
+| User deletes `replicas` or `storage` from Git | **rejected** by CRD CEL; never a scale-down or a lost volume |
+| User deletes `resources` from Git | admitted with a warning; the component runs without requests or limits (a restart) |
+| User deletes `schedulingPolicy` from Git | admitted with a warning; the provider's documented placement applies |
+| Provider release | shape defaults and constants are frozen (§4.13) and capacity is explicit, so nothing running moves |
+
+`everestctl instance update` help (openeverest/openeverest#4090) says: `storage.size` is required; removing `replicas`, `storage` or a component's `type` is rejected; removing `resources` means no requests or limits; `{}` and absent `resources` are the same.
+
+### 4.6 Where it runs, failure policy
+
+* **CRD CEL** carries every rule of §4.3. It is never down and gives the same answer whether core is up or not.
+* **Provider `Validate`**, in provider-runtime's validating webhook (`failurePolicy: Ignore`), requires the engine's `storage`, checks the `resources` rules of §4.1 and the provider's minimums. The instance-validation rule of openeverest/openeverest#3362 is that a provider that is down, rolling out or broken never blocks an Instance write; it concerns provider outages only, and stays as it is. Core's own webhooks on Backup, Restore and BackupImport already fail closed.
+* **Reconcile-time validation never stalls a stored Instance** (openeverest/openeverest#4099). `checkSpec` (`provider-runtime/reconciler/provider.go:663`) re-runs `Validate` on every reconcile. Rule: a release must not reject a stored Instance that the previous release accepted. When validation fails at reconcile for an Instance whose current generation was already synced successfully, provider-runtime keeps syncing it and reports a non-stalling condition instead of `ValidationFailed`. Admission still rejects new violating writes, and its ratchet forgives errors the old object already had.
+* **Removal warning.** provider-runtime's admission handler warns when an update removes `resources` (now no requests or limits) or `schedulingPolicy` (the documented placement applies).
+
+### 4.7 Zero-config: default presets, the CLI and `--storage-size`
+
+* **Default presets** (§4.2) carry v1's `small` values per provider and topology, limits only, and schedule on the **reference dev cluster**: a single-node k3d or kind cluster. Default anti-affinity follows v1 (preferred, not required, where v1 used preferred), and the presets' anti-affinity term gets the `labelSelector` it lacks today (without one it matches nothing). PXC and PG ship no presets today and must add them.
+* **Finding the default preset.** The CLI and the UI use the same rule: a `ClusterInstancePreset` with the label, for the provider (`spec.providerRef.name`) and the chosen topology. One match: use it. No match: the CLI fails as below, and the UI starts with empty, required sizing fields. More than one, for example when an admin also labels a preset of their own (§4.8): neither client picks one, and both name the clashing presets so the admin can fix the labels.
+* **CLI:** `everestctl instance create --provider X` uses the provider's `defaultTopology` and the default preset for it, unless sizing flags are given; `--storage-size` sets the engine size; it prints what it chose (`engine: 3 × 1 CPU / 4Gi, 25Gi (preset small)`). Without a default preset it fails naming `--storage-size` and the `--set` paths. `--dry-run=server -o yaml` gives a complete manifest for Git and strips server-populated fields (`metadata.managedFields`, `uid`, `resourceVersion`, `creationTimestamp`, `generation`, `status`) — today `pkg/cli/instance/create.go` prints the server response as is, and a committed `managedFields` breaks the next server-side apply.
+* **UI:** the wizard pre-selects the provider's `defaultTopology`, then that topology's default preset:
+  1. The form opens with the default preset's values, and every field stays editable. This is not the one-click preset deploy, whose cards stay as they are.
+  2. The values come from the preset in the cluster, so the wizard and the CLI start from the same object, including fields the uiSchema has no pre-fill for, such as the preset's anti-affinity. The uiSchema capacity `defaultValue`s are the fallback when the wizard can't read a default preset (the provider ships none, or the user lacks `cluster-instance-presets:read`); they must equal the default preset, and the drift test guards them.
+  3. The wizard writes every value explicitly into the Instance.
+
+  The form pre-fills a missing `storage.size` from `status.components[].storage.size` and checks shrinks against it, not against `spec`. The UI shows admission warnings: before a write it sends the same request with `dryRun=All` (create, update and patch accept it) and asks the user to confirm when warnings come back, such as removing `resources`, removing `schedulingPolicy` or `replicas: 0`. Clearing a `resources` section removes the group, which means no limits. Clearing every field of a group removes the group, never an empty `storage` or `limits` (the CRD rejects `storage` without a size). The uiSchemas follow three rules: a field whose absence is documented is not `required` (resources, PSMDB hidden nodes, Valkey storage); its helper text says what empty means ("Leave empty for no limits", "Leave empty to match the nodes", "Leave empty to keep the data in memory only"); and the §4.1 memory-limit rule is also a uiSchema rule, so the error shows on the field. Valkey's persistence becomes an explicit choice at creation once toggles can remove a whole group (#4108). UI CEL rules guard every optional path with `has()`. The overview uses `defaultTopology` for an Instance without `spec.topology.type`; with no `defaultTopology`, the UI falls back to the first topology.
+* **UI toggles.** A toggleable group today removes only the fields listed under it, so switching off a component whose other fields are set (Neo4j Read with `resources`; PSMDB Hidden nodes, whose `schedulingPolicy` lives in the shared scheduling widget) leaves the component without `replicas`, which §4.3 rejects. An optional `path` on the toggle (openeverest/openeverest#4108) makes switching it off remove the whole component; without `path` the toggle behaves as today. A component list on the scheduling widget (#4109) lets providers put a component's affinity under its toggle; it is not needed for GA.
+* **`kubectl` and GitOps:** a manifest names its sizes. The docs show a complete minimal manifest per provider, and `--dry-run=server -o yaml` as the way to get one.
+
+### 4.8 Admin defaults
+
+Precedence: **user value > preset**. Both arrive as user values. Admins who want different sizing ship their own `ClusterInstancePreset`s; admins who must enforce limits on `kubectl` users use LimitRange or Kyverno. A core admin-override mechanism is not planned (D-7).
+
+### 4.9 Migration and provider releases
+
+* **v1→v2 converter** (openeverest/openeverest#4092) emits every value explicitly or refuses adoption. v1 always has a storage size. A v1 cluster without limits gets `resources: {}`, which means the same as no `resources`. A v1 ProxySQL cluster below the 1G memory floor (§4.13) is raised to 1G, with a `Changed` note, because adoption is a CREATE and would otherwise dead-end.
+* **Stored pre-GA Instances without a size.** No volume is resized on upgrade. `Sync` keeps the pre-GA size for an Instance that lacks one (the old Go fallback, or the live volume) and returns a `StorageSizeRequired` validation warning (recorded as a `ValidationWarning` Event), without taking the Instance out of Ready; `status.components[].storage.size` carries the value to write. No new write can create this state, because new Instances must set the size. This legacy fallback lives only for that case, and is removed once `Release.minUpgradableFrom` (spec 009) passes the last pre-GA release; an upgrade preflight names the Instances still affected.
+* **Resources on upgrade.** Removing the capacity Go fallbacks restarts components that relied on them, which then run without requests or limits. Acceptable before GA; the release notes say "set `resources` to keep your current limits".
+* **Provider releases after GA** keep shape defaults and documented constants frozen (§4.13). Default presets may change between releases: they only affect Instances created afterwards, which carry the values explicitly.
+
+### 4.10 Version (phase 2)
+
+`spec.version` is persisted at CREATE from `defaultVersion` and may not be removed (CEL). `status.version` becomes observation only. Amend spec 009. Rationale: one rule ("what runs is in spec"); `status` is excluded from GitOps and from most restores, so today an Instance without `spec.version` restored from backup silently resolves the current default. Engine version is the field managed services and operators default most often, and CNPG and MariaDB freeze it by persisting it at creation.
+
+### 4.11 Docs
+
+At openeverest.io/docs: the doctrine and the classification (§4.1), per provider the shape defaults, documented absences and constants; the default presets; a complete manifest per provider and how to get one (`--dry-run=server -o yaml`); "why was my change rejected?"; that deleting an Instance deletes its data; that deleting `serviceType` from Git returns it to the CRD's `ClusterIP`.
+
+### 4.12 Delivery: before GA and v2.1
+
+What cannot wait is anything that changes what the GA API *means*, because changing it after GA breaks users. Issues for this group carry the core `v2.0.0-ga` milestone.
+
+**Before GA**
+
+| Step | Content | Why before GA |
+|---|---|---|
+| **G1 — default topology (#3996, narrowed)** | `ProviderSpec.defaultTopology` + CEL that it names one of `topologies`; `spec.topology.type` immutable once set; CLI uses `defaultTopology` instead of `firstTopology`; the UI uses it in the wizard and the overview (#4110). provider-sdk#95 trimmed to the `defaultTopology` passthrough. Every provider with more than one topology declares one (Valkey: `replication`). | fixes #3988 and the CLI/runtime disagreement in #3546; immutability added after GA would reject writes GA accepted |
+| **G2 — CRD hardening (#4094, revised)** | the rules of §4.3: `Storage.Size` back to a required plain `resource.Quantity` with `> 0`; removal bans on `replicas` and `storage`; `type` `MinLength=1` and not removable; `storageClass` immutable; the type-change exemption; `+structType=atomic` on `resources` and `schedulingPolicy`; no rules on presets; neutral messages; envtest for Update, SSA and merge patch | rules added after GA would reject manifests GA accepted |
+| **G3 — provider alignment** (§4.13) | per provider: remove the capacity Go fallbacks (apart from the §4.9 legacy path) and the capacity entries in `defaults:` blocks; require the engine `storage.size` (and PSMDB configServer's) in `Validate`; one value per shape field across every source, with a test; the `resources` rules of §4.1; the ProxySQL memory floor; storage-resize handling; volumes deleted with the Instance; the components a minimal Instance gets; Valkey storage absent means ephemeral; uiSchemas follow the three rules of §4.7 (no `required` on a field with a documented absence, helper text for empty, the memory-limit rule in the form), with a drift test | shape values freeze at GA; a capacity default shipped at GA could never be removed |
+| **G4 — freeze, wording, migration** | the freeze rule (§4.13), mirrored in provider-sdk's "Cutting a Release"; the instance-validation docs quote #3362 as it is; the converter (§4.9); `everestctl instance update` help (§4.5); release notes: deleting an Instance deletes its data, set `resources` to keep current limits; per-provider follow-up issues for `defaultTopology`, so that a PR's `Fixes #N` does not close deferred work | each would otherwise be a broken GA promise |
+| **G5 — provider-runtime** | the reconcile-time ratchet (#4099), the removal warning (§4.6), and the first-time topology check (#4116) | without it, every minimum added for GA stalls stored Instances on upgrade |
+| **G6 — default presets and clients** | a labelled default `ClusterInstancePreset` per provider and topology; CLI default preset, `--storage-size` and the printed summary; UI pre-selection from the preset in the cluster, editable, writing explicit values; uiSchema pre-fills equal to the preset as the fallback; the UI shows admission warnings with a dry-run confirm; `status.components[].storage.size` published by every provider and used by the form (§4.3, §4.7) | without it, the required size breaks zero-config |
+| **G7 — uiSchema toggles** | an optional `path` on toggleable groups (#4108, recorded in the uiSchema contract, specs#28); PSMDB Hidden nodes (provider-percona-server-mongodb#229) and Neo4j Read (provider-neo4j#95) set it | without it, switching off a toggle can save a component without `replicas`, which G2 rejects |
+
+**v2.1** (direction agreed; the scope is fixed in a revision of this spec)
+
+* **Stays:** the CEL bans; the reconcile ratchet; a parameter-removal check (parameters are `x-kubernetes-preserve-unknown-fields`, which CEL cannot read), opt-in per parameter: a provider marks the few parameters whose removal would silently change something, and every other parameter, such as custom configuration or plugin lists, stays freely clearable, since forms clear optional parameters as a normal edit; an upgrade preflight (§4.9); at most a fail-open mutator at CREATE that persists shape scalars (`topology.type`, later `spec.version`).
+* **Option to evaluate:** Percona's `crVersion` pattern, a `spec.defaultsRevision` written at create, so that a future shape change applies to new Instances only.
+* **Dropped:** managedFields carry-over, the sync gate, the granularity table and the capacity freeze (§4.4).
+* openeverest/openeverest#4080, #4081, #4082, #4083, openeverest/provider-sdk#98 and openeverest/docs#58 need rescoping.
+
+**Phase 2:** `spec.version` (§4.10, D-4).
+
+**Spec amendments:** 006 (precedence: user > preset; no server capacity default); 009 (phase 2, version; `minUpgradableFrom` ends the legacy size path); the uiSchema contract in openeverest/specs#28 (capacity `defaultValue`s are pre-fills equal to the default preset). The instance-validation and Instance-status designs, when published here, record the reconcile-time ratchet and `StorageSizeRequired`.
+
+### 4.13 Provider value alignment (before GA)
+
+Today each provider keeps a "default" in up to five places that disagree: Go fallbacks; `supportedFields` and `parametersSchema` `default`s; the uiSchema `defaultValue`; presets; and the `config.components.*.defaults:` blocks in `topology.yaml`, which are dead (provider-sdk drops them, `internal/generate/assemble.go:261`). Inventory on `main`, 2026-12-23: PSMDB 86dc924, PXC 4b21a1e, PG 174693a, PS f3b263a, Valkey 735cbd7.
+
+**Rules for G3**
+
+- **Capacity lives in presets.** The GA sizing values below are the default presets' values, not provider defaults. Presets are named sizes; other presets may differ.
+- **Follow v1.** For engines v1 had (MySQL/PXC, MongoDB/PSMDB, PostgreSQL), the default preset carries what a v1 user got from the wizard's pre-selected `small` size, limits only. Where v1 had no equivalent, a development floor that keeps the topology's guarantees and schedules on the reference dev cluster. Memory is written in `Gi` (v1 sent decimal `G`).
+- **One value per shape field** across Go, the schema `default`, uiSchema and the `defaults:` block, and uiSchema capacity pre-fills equal to the default preset; a test per provider asserts both.
+- **Sync never fights the operator.** Shrink checks compare a new size against the provisioned volume, not against an unset old value. When the operator rejects or reverts a resize, the provider reports `StorageResizeRejected` naming the size to set (also in `status.components[].storage.size`), and backs off instead of re-applying in a loop (the PSMDB revert loop). Admission rejects an explicit value the provider knows the operator will refuse.
+- **Deleting an Instance deletes its volumes,** for every provider; backups keep data. Each provider sets its operator's deletion mechanism rather than deleting PVCs by hand.
+- **Freeze rule.** Shape defaults and documented constants are frozen from each provider's first release built for v2.0.0 (not the core GA tag), including the bundled operator's values where the provider leaves such a field to it. Capacity is not covered: the server never defaults it, and presets only affect new Instances. Escape hatch: a frozen value found harmful may change, with a release note and an amendment to this spec. provider-sdk's "Cutting a Release" mirrors the rule.
+
+**v1 baseline**
+
+Sources: `openeverest@v1.x` `ui/.../cluster-form/resources/constants.ts` and the everest-operator. In v1's API, `engine.storage.size` was required and unset `resources` meant "limits are not imposed"; `small` was a wizard pre-selection.
+
+| Item | MySQL | MongoDB | PostgreSQL |
+|---|---|---|---|
+| Engine replicas | 3 | 3 | 2 |
+| Engine CPU / memory / storage | 1 / 2G (3G for 8.4) / 25Gi | 1 / 4G / 25Gi | 1 / 2G / 25Gi |
+| Proxy | HAProxy | mongos (sharded only) | PgBouncer |
+| Proxy replicas | engine replicas | engine replicas | engine replicas |
+| Proxy CPU / memory | HAProxy 200m / 200M; ProxySQL 600m / 1G + 2Gi volume | mongos 1 / 2G | PgBouncer 200m / 128Mi (operator); the v1 UI's 1 CPU / 30M is a mix-up and is not copied |
+| Sharding | — | 2 shards, 3 config servers | — |
+| Expose | ClusterIP | ClusterIP | ClusterIP |
+
+**Shape defaults (frozen; ✗ = changes on `main`)**
+
+| Provider | Field | Today (Go / UI) | GA value | Basis |
+|---|---|---|---|---|
+| PSMDB | default topology | replicaSet / replicaSet | `replicaSet` | all agree |
+| | engine replicas | 3 / 3 | 3 | v1 |
+| | `numShards` | 2 / **1** | 2 ✗ UI | v1 |
+| | configServer, mongos replicas | 3 / 3 | 3 | v1 |
+| PXC | engine replicas | 3 / 3 | 3 | v1 |
+| | proxy type | none, required / haproxy | `haproxy` ✗ Go fallback, not required | v1 |
+| | proxy replicas | 2 / 2 | 3 ✗ | v1 (= engine replicas) |
+| PG | engine replicas | none, required / 2 | 2 ✗ Go fallback, not required | v1 UI |
+| | proxy replicas | none, required / 2 | 2 ✗ Go fallback, not required | v1 (= engine replicas) |
+| PS (MySQL; no v1, follows v1 MySQL) | default topology | groupReplication (Go) / async (CLI, UI) | `groupReplication` ✗ | Go and Percona recommendation |
+| | engine replicas | none, fails at Sync / 3 | 3 ✗ Go fallback; `Validate` checks it | v1 MySQL |
+| | proxy type, async / GR | haproxy / haproxy; **router** / **haproxy** | `haproxy` / `router` ✗ GR UI | v1 / MySQL's native router for GR |
+| | proxy replicas | 2 / 2 | 3 ✗ | v1 MySQL (= engine replicas) |
+| | proxy (both topologies), orchestrator (async) when absent | not deployed; operator `unsafeFlags` set | deployed as `{}` ✗; `unsafeFlags` only for an explicit `replicas: 0`, with a warning | the operator treats absence as unsafe (§4.1) |
+| | orchestrator replicas | 3 / 3 | 3 | — |
+| Valkey (no v1) | default topology | replication (Go) / cluster (CLI, UI) | `replication` ✗ | Go, simplest shape |
+| | engine replicas (per shard) | **0** / **1** | 1 ✗ Go | development floor with one replica |
+| | `numShards` (cluster) | 3 / 3 | 3 (+ schema `default`) | — |
+
+**Default preset values (limits only)**
+
+| Provider | Component | CPU / memory / storage | Basis |
+|---|---|---|---|
+| PSMDB | engine | 1 / 4Gi / 25Gi | v1 |
+| | configServer | 1 / 2Gi / 25Gi | UI today; storage as engine |
+| | mongos | 1 / 2Gi | v1 |
+| PXC | engine | 1 / 3Gi / 25Gi | v1 small for 8.4, the default version |
+| | HAProxy | 200m / 200Mi | v1 |
+| PG | engine | 1 / 2Gi / 25Gi | v1 |
+| | PgBouncer | 200m / 128Mi | v1 operator |
+| PS | engine | 1 / 3Gi / 25Gi | v1 MySQL 8.4 |
+| | proxy | async HAProxy 200m / 200Mi; GR Router 200m / 256Mi | v1 MySQL / Percona sample CR |
+| | orchestrator | Percona sample CR values | Percona sample CR |
+| Valkey | engine | 1 / 2Gi; no storage (ephemeral) | UI today; persistence is opt-in |
+
+**Documented absences and constants (frozen)**
+
+| Provider | Field | Meaning when absent |
+|---|---|---|
+| PSMDB | hidden `resources` / `storage` | follows the engine; the UI does not pre-fill them |
+| | backupAgent `resources` | 300m / 1G limits (today's value, now documented) |
+| PXC | ProxySQL `storage` | 2Gi |
+| | ProxySQL `resources` | none, like every proxy; when `proxy.type: proxysql` and `resources` is set, `Validate` requires memory ≥ 1G (decimal, v1's value), on the limit if set, else the request; no CPU floor |
+| Valkey | `storage` | ephemeral; adding `storage.size` to a cluster that runs without persistence is rejected at admission (`ValidateReferences` reads the live cluster), because the operator refuses it |
+| all | engine and proxy `resources` | no requests or limits |
+
+**Also part of G3, per provider**
+
+- Fix the `defaults:` blocks to the shape values above, with no capacity entries.
+- Delete Go fallbacks that `Validate` makes unreachable.
+- Declare `defaultTopology` (G1), tracked in a per-provider follow-up issue.
+- Add `has()` guards to UI CEL rules on every optional path, `proxy.type` included.
+- Delete volumes with the Instance: Valkey sets the operator's `PersistenceSpec.ReclaimPolicy: Delete`; PS MySQL checks that it sets the operator's PVC-deletion finalizer `percona.com/delete-mysql-pvc`.
+- Valkey: revert the 10Gi storage default; derive `maxmemory` only from a memory limit the user set (D-6); report the single-shard manual-takeover state in status (an `AwaitingManualTakeover`-style condition) when persistence is on.
+- Clean up stale schema comments and examples (PXC's HAProxy-storage comment, PS `values.yaml` preset example).
+- Add a chainsaw test that creates an Instance from each default preset on the reference dev cluster and asserts the values above.
+
+## 5. Definition of Done
+
+* **Before GA:** every provider has one value per shape field across every source, with a test; no capacity Go fallback remains outside the §4.9 legacy path; `defaultTopology` is declared and used by the CLI and the UI; the CRD rules of §4.3 are in place, and `resources: {}` survives a server-side apply; a default preset per provider and topology schedules on the reference dev cluster; a provider upgrade never moves a previously synced Instance to `ValidationFailed` and never resizes a volume.
+* `everestctl instance create --provider X` (no flags) creates a Ready Instance for every provider that ships a default preset, prints what it chose, and otherwise fails naming `--storage-size`.
+* A manifest from the CLI or the UI, applied with `kubectl apply` (CSA and `--server-side`), `kubectl replace`, Argo CD (CSA, ServerSideApply, `Replace=true`) and Flux, shows no drift and no conflicts on re-apply (k3d e2e).
+* A manifest without the engine's `storage.size` is rejected, naming the path.
+* In the UI, switching off any toggle that stands for a component saves an Instance the CRD accepts.
+* The UI shows every admission warning before the write, and an Instance without a stored size can be edited from the form, pre-filled from `status.components[].storage.size`.
+* Deleting a user-set `replicas` from Git is rejected; deleting `resources` is admitted with a warning (e2e).
+* envtest covers the CRD rules (Update, SSA and merge patch), ratcheting of a stored `storage` without a size, and asserts that the preset CRDs carry no `oldSelf` rule.
+* Docs at openeverest.io/docs as in §4.11.
+
+## 6. Alternatives Considered
+
+* **Providers handle missing values in `Sync`** (status quo). Rejected: produces the contradictions in §2, invisible to every reader, and moves running databases on provider upgrade.
+* **Server-side capacity defaults sized like v1** (D-2, rounds 1–7). Reversed by D-7: capacity fails "works well for most users"; Kubernetes, v1's API, most operators and most managed services require it or take it from a tier; and the round-7 code review traced its problems to these defaults.
+* **A `Storage.Size` pointer** (#4094 as first written). Rejected: needed only for a size default; its nil value panics at 45 provider call sites without a compiler error.
+* **A CLI default size instead of a preset.** Held back: the default preset carries the whole v1 `small` shape; a CLI default is the fallback if Developer Preview users drop off at the required-size error (D-7). Never a server default.
+* **Keep the live storage size for every Instance whose size is unset** (round 7, P2). Rejected as a general rule: identical specs would give different databases. §4.9 keeps the pre-GA size only for pre-GA Instances, a state no new write can create.
+* **CRD structural `default:` markers.** Impossible for shape: one `Instance` CRD for all providers; also applied on read without being persisted, so a change moves every stored object.
+* **Typed `ComponentDefaults{Replicas, Storage, Resources}` + RFC 7386 merge (PR #3996).** Rejected: too narrow, `null` deletes defaults, deep merge of `resources` yields requests > limits.
+* **Default on every write, Kubernetes-style (removal resets to default).** Rejected for `replicas`: deleting `replicas: 5` from Git must not scale down a database.
+* **CRD removal bans on `resources` and `schedulingPolicy`.** Dropped in round 7: removing one costs a restart, not data, and the ban broke server-side apply, `helm upgrade` of chart-shipped presets and the UI section edit.
+* **Proxy type as the component key** (`haproxy`, `proxysql`, `router` as separate components). Not chosen: it changes the component model of PXC and PS for one floor; type-specific needs are `Validate` minimums.
+* **Provider-served defaulting webhook.** Rejected: 18 chart changes, provider pods are not HA, release train per fix.
+* **The persisted-defaults machinery** (§4.4). Superseded by D-7.
+
+## 7. Decisions and Open Questions
+
+**Maintainer decisions (taken 2026-12-23)**
+* **D-1 — accepted.** The core `instance-removals` validating webhook uses `failurePolicy: Fail`, called only for updates that remove a component or change a parameters payload. Its scope is re-decided in the 2.1 revision (§4.12). #3362's rule, that a provider outage never blocks an Instance write, is unchanged.
+* **D-2 — reversed by D-7.** Providers could declare capacity defaults, sized as in v1.
+* **D-3 — deferred to phase 2 (#4084), unchanged.** Admin overrides of provider defaults. With D-7 their scope narrows to shape defaults and to which preset is the default; for capacity, admins can ship their own presets or use LimitRange or Kyverno (§4.8).
+* **D-4 — deferred to phase 2.** `spec.version` persistence with a spec 009 amendment (§4.10).
+
+**Round 7 decisions (2026-12-24)**, after code review of the before-GA PRs:
+* **D-5 — accepted; its capacity items are superseded by D-7.** Still in force: no removal ban on `resources` or `schedulingPolicy`, both atomic; the bans on `replicas`, `storage` and `components[*].type`; `storageClass` immutable; the type-change exemption; no rules on presets; neutral messages; the memory-limit and `requests <= limits` rules; the ProxySQL memory floor; resize handling; volumes deleted with the Instance; components unsafe to omit; the reconcile-time ratchet; the freeze start and escape hatch; the reference dev cluster; the #3362 quote corrected.
+* **D-6 — Valkey `maxmemory` (2026-12-24).** Applies only when the user sets a memory limit, since none is defaulted (D-7). Then, if the user sets no `maxmemory`, the Valkey provider's `Sync` sets it to 75% of the limit and leaves `maxmemory-policy` at `noeviction`; with no memory limit it sets nothing. This is engine tuning derived from `resources` (like PXC's my.cnf), and the 75% ratio is a documented constant covered by the freeze. Reason: without it, a growing dataset or a fork during BGSAVE passes the limit and is OOM-killed; 25% headroom matches ElastiCache's default reserved memory; the operator applies it live, without a restart.
+* **Implementation note (2026-12-24).** `requests <= limits` cannot be a CRD rule: the CEL cost estimator rejects it on the unbounded `ResourceRequirements` maps. Each provider's `Validate` enforces it instead.
+
+**Round 8 (2026-12-24)**
+* **D-7 — capacity is not server-defaulted; reverses D-2.** The server defaults a value only if it "works well for most users". Capacity chosen for the user's workload fails that test and is never server-defaulted; shape and workload-independent internal sizes pass it. The classification is §4.1; zero-config comes from default presets (§4.7); the 2.1 machinery shrinks (§4.12). All four committee members reversed their own round-1 positions. Research behind it:
+  * *Managed DBaaS:* compute size is almost always required and picked from a named tier; storage is required, derived from the tier or grown with usage, and a fixed server default is rare. Engine version is the field most often defaulted, and existing instances are not moved when that default changes.
+  * *Kubernetes operators:* storage size is required almost everywhere (CNPG, Crunchy, Zalando, StackGres, the four Percona operators, MariaDB, Strimzi, Vitess); absent CPU and memory usually mean none; HA is opt-in or enforced by a safety check. CNPG and MariaDB persist a version default at creation; Percona's `crVersion` gates default changes to new clusters.
+  * *Cloud-native guidance:* Kubernetes never invents capacity (a PVC requires a size, unset container resources are unbounded, admins default through LimitRange) but does default shape (`replicas: 1`), statically and persisted; a default is a compatibility promise. CRD validation ratcheting forgives a newly required key only while the node that holds it is unchanged, which is why `size` is required inside `Storage` and the engine's `storage` is required in `Validate`.
+  * Also v1's own API (size required, resources "not imposed" when unset) and the round-7 findings, which all traced back to D-2.
+
+  The maintainer also decided that absent Valkey storage means ephemeral, the operator's native mode, and that the default preset is marked with the label `openeverest.io/default-preset: "true"` on a `ClusterInstancePreset`.
+
+  What would change the decision: Developer Preview users dropping off at the required-size error (then a CLI default, never a server one); eviction incidents from engines without limits (then the engine's memory limit becomes required); a real need for admin defaults on `kubectl` that LimitRange or Kyverno can't meet (then a mutator).
+
+**Open questions**
+* **Group replication 3Gi.** The 1 GiB XCom cache is not set by the operator; load-test the default preset's value, or set a smaller cache in the base configuration.
+* **2.1 scope** (§4.12): whether shape defaults are persisted at create, and whether `spec.defaultsRevision` replaces per-field persistence.
+
+**Lab checks**
+* That CEL `has()` rules ratchet like `required` (KEP-4008) on stored objects, and the cost of the `> 0` rule on an int-or-string quantity.
+* Argo CD (CSA, ServerSideApply, ServerSideDiff, `Replace=true`, self-heal) and Flux: no drift, no conflicts; whether either surfaces admission warnings.
+
+## 8. References
+
+* v1 sizing: `openeverest@v1.x` `ui/apps/everest/src/components/cluster-form/resources/constants.ts`, `pages/database-form/database-form.utils.ts`; everest-operator `providers/{pxc,psmdb,pg}/applier.go`, `api/everest/v1alpha1/databasecluster_types.go`
+* Kubernetes API conventions, Defaulting: https://github.com/kubernetes/community/blob/master/contributors/devel/sig-architecture/api-conventions.md
+* CRD validation ratcheting, KEP-4008: https://github.com/kubernetes/enhancements/blob/master/keps/sig-api-machinery/4008-crd-ratcheting/README.md
+* Server-Side Apply: https://kubernetes.io/docs/reference/using-api/server-side-apply/
+* CRD defaulting: https://kubernetes.io/docs/tasks/extend-kubernetes/custom-resources/custom-resource-definitions/#defaulting
+* Argo CD diff strategies: https://argo-cd.readthedocs.io/en/stable/user-guide/diff-strategies/
+* CloudNativePG: defaulting webhook on create/update plus reconciler fallback (`internal/webhook/v1/cluster_webhook.go`, `internal/controller/cluster_controller.go`)
+* Kubernetes admission webhook good practices: https://kubernetes.io/docs/concepts/cluster-administration/admission-webhooks-good-practices/
