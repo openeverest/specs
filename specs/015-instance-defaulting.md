@@ -304,7 +304,7 @@ Sources: `openeverest@v1.x` `ui/.../cluster-form/resources/constants.ts` and the
 **Maintainer decisions (taken 2026-12-23)**
 * **D-1 — accepted.** The core `instance-removals` validating webhook uses `failurePolicy: Fail`, called only for updates that remove a component or change a parameters payload. Its scope is re-decided in the 2.1 revision (§4.12). #3362's rule, that a provider outage never blocks an Instance write, is unchanged.
 * **D-2 — reversed by D-7.** Providers could declare capacity defaults, sized as in v1.
-* **D-3 — superseded by D-7.** Admin overrides of provider defaults; admins ship their own presets, or use LimitRange or Kyverno (§4.8).
+* **D-3 — deferred to phase 2 (#4084), unchanged.** Admin overrides of provider defaults. With D-7 their scope narrows to shape defaults and to which preset is the default; for capacity, admins can ship their own presets or use LimitRange or Kyverno (§4.8).
 * **D-4 — deferred to phase 2.** `spec.version` persistence with a spec 009 amendment (§4.10).
 
 **Round 7 decisions (2026-12-24)**, after code review of the before-GA PRs:
