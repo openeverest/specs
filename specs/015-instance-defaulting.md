@@ -393,9 +393,10 @@ Sources: `openeverest@v1.x` `ui/.../cluster-form/resources/constants.ts` and the
   * **Components (§4.1).** When the operator treats a component's absence as unsafe, it is deployed when absent; opting out is `replicas: 0`, with a warning. PS MySQL `proxy` and async `orchestrator`; Orchestrator gets limits-only resources.
   * **Reconcile-time ratchet (§4.6, G5).** A release must not reject a stored Instance that the previous release accepted; provider-runtime keeps syncing an already-synced generation that fails validation, and warns on removal of an atomic group.
   * **Other (§4.7, §4.9, §4.13).** The freeze starts at each provider's first release built for v2.0.0, covers effective values and has an escape hatch. `schedulingPolicy` and PSMDB `backupAgent.resources` are defaultable. A reference dev cluster and a per-provider one-value test. Follow-up issues so `Fixes #N` does not close deferred work. The #3362 quote is corrected.
+* **D-6 — Valkey `maxmemory` (2026-12-24).** When the engine has a memory limit and the user sets no `maxmemory`, the Valkey provider's `Sync` sets `maxmemory` to 75% of the limit and leaves `maxmemory-policy` at `noeviction`; with no memory limit it sets nothing. This is engine tuning derived from `resources` (like PXC's my.cnf), not a declared default; the freeze covers it as an effective value. Reason: without it, a growing dataset or a fork during BGSAVE passes the limit and is OOM-killed; 25% headroom matches ElastiCache's default reserved memory; the operator applies it live, without a restart.
+* **Implementation note (2026-12-24).** `requests <= limits` cannot be a CRD rule: the CEL cost estimator rejects it on the unbounded `ResourceRequirements` maps. Each provider's `Validate` enforces it instead.
 
 **Open questions (not decided in round 7)**
-* **Valkey `maxmemory`.** The new 2Gi limit without `maxmemory` risks OOM while snapshotting. No value has been proposed.
 * **Group replication 3Gi.** The 1 GiB XCom cache is not set by the operator; load-test the GA value before it freezes, or set a smaller cache in the base configuration.
 
 **Lab checks (gate B1, §4.12)**
