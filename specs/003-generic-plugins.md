@@ -3,7 +3,7 @@
 *   **Status:** Draft
 *   **Authors:** @spron-in
 *   **Created:** 2026-04-09
-*   **Last Updated:** 2026-12-03 (plugin API access: separate delegated and workload declarations, the delegated user token, workload identity, and their authorization ceilings, §7.1, §10.1–10.4, §11.3). 2026-09-28
+*   **Last Updated:** 2026-12-26 (the `everestctl extension` command, `Plugin.spec.cli` and the `InstalledExtension` CRD were removed before GA; plugins install with Helm or through Plugin Hub, §6.4, §7.2, §12). 2026-12-03 (plugin API access: separate delegated and workload declarations, the delegated user token, workload identity, and their authorization ceilings, §7.1, §10.1–10.4, §11.3). 2026-09-28
 *   **Related Issues:** [openeverest#2661](https://github.com/openeverest/openeverest/issues/2661) (plugin UI design), [openeverest#3076](https://github.com/openeverest/openeverest/pull/3076) (implementation)
 *   **Related specs:** [001 — Modular core / Provider plugins](./001-plugins-architecture.md)
 
@@ -39,7 +39,7 @@ Without an extension model for this class of capability, every such feature must
 | **Backend** | An optional HTTP service that implements custom logic on behalf of the plugin. |
 | **Frontend bundle** | An optional ESM JavaScript module loaded at runtime into the web UI shell. |
 | **Extension point** | A named, typed slot in the host UI or CLI where a plugin registers a contribution. |
-| **InstalledExtension** | A cluster-scoped CR that records an installed extension (a generic plugin or a spec 001 provider). Per-cluster plugin visibility is governed by Everest RBAC, not by fields on this CR. |
+| **InstalledExtension** | A cluster-scoped CR that recorded an installed extension (a generic plugin or a spec 001 provider). Removed before GA (§7.2). |
 | **Infrastructure plugin** | A generic plugin that creates and manages its own Kubernetes resources (Deployments, Services, ConfigMaps) in response to lifecycle events. Its `ServiceAccount`, `Role`/`ClusterRole`, and `RoleBinding`/`ClusterRoleBinding` are shipped by the plugin bundle itself (Helm chart); the host does not generate plugin RBAC. |
 | **Stateful plugin** | A generic plugin that declares custom resource schemas in its manifest. The host installs the CRDs, watches instances via a dynamic informer, and routes reconciliation events to the plugin backend over HTTP. The plugin does not run its own operator. |
 | **Plugin CRD** | A `CustomResourceDefinition` declared by a stateful plugin under the `plugins.openeverest.io` API group. Installed, validated, and watched by the host; reconciled by the plugin backend via webhook-style HTTP callbacks. |
@@ -123,6 +123,8 @@ The bundle shares only React with the host (through a browser import map) and bu
 
 A container image (can be the same image as the backend) that the plugin exposes as a CLI subcommand through `everestctl`.
 
+> **Removed before GA.** `Plugin.spec.cli` and the `everestctl extension` command (§12) were removed before GA (openeverest/openeverest#4017). A CLI contribution may come back later as an additive change.
+
 ## 7. CRD Sketches
 
 ### 7.1 `Plugin` (cluster-scoped)
@@ -194,11 +196,11 @@ spec:
     #     - verb: read-events
     #       resource: instances
 
-  # CLI contribution (optional).
-  cli:
-    image: "ghcr.io/acmecorp/sql-explorer-cli:1.2.0"
-    subcommand: "sql-explorer"
-    description: "Interact with SQL Explorer from the terminal."
+  # CLI contribution: removed before GA (§6.4).
+  # cli:
+  #   image: "ghcr.io/acmecorp/sql-explorer-cli:1.2.0"
+  #   subcommand: "sql-explorer"
+  #   description: "Interact with SQL Explorer from the terminal."
 ```
 
 Kubernetes RBAC the plugin's `ServiceAccount` requires (e.g., `apps/deployments`,
@@ -213,7 +215,7 @@ rejected at install time.
 `metadata.name` is the plugin's canonical identity. It is referenced as a
 global key by the proxy path (`/v1/clusters/{cluster}/plugins/{name}/...`), Everest RBAC
 (the cluster-scoped `plugins` resource, object `{cluster}/{name}`, §11.2), frontend extension-point routes (`/plugins/{name}`),
-`InstalledExtension.spec.plugin.pluginCRName`, the CLI subcommand, and the API group
+and the API group
 of any `customResources` (`<name>.plugins.openeverest.io`, §10.8). It must
 equal the chart's identity — see §10.7 for the chart-side rule. The host
 rejects `Plugin` CRs whose name does not match `^[a-z][a-z0-9-]{0,62}$` or
@@ -221,13 +223,15 @@ whose name collides with an existing `Plugin` CR.
 
 ### 7.2 `InstalledExtension` (cluster-scoped)
 
+> **Removed before GA.** The `InstalledExtension` CRD was removed before GA, together with the `everestctl extension` command that created it (openeverest/openeverest#4017). Core keeps no install record: what is installed is the set of `Plugin` and `Provider` CRs, and tracking upgrades against the hub catalog belongs to Plugin Hub (spec 007 §4.10). The sketch below is kept for reference only.
+
 A single cluster-scoped CR records the install state of an extension — either
 a generic plugin or a spec 001 provider. It records install metadata only;
 per-cluster plugin visibility and user access are governed by Everest RBAC
 (see §11), not by fields on this CR.
 
-The CR is created by `everestctl extension install` (never by the user
-directly editing YAML). Cluster-admin owns it.
+The CR was created by `everestctl extension install` (never by the user
+directly editing YAML). Cluster-admin owned it.
 
 ```yaml
 apiVersion: extensions.openeverest.io/v1alpha1
@@ -850,8 +854,8 @@ short-lived API-server-signed JWT as a bearer token. The exchange, principal cla
 live Plugin checks, rotation, and failure behavior are specified in
 [spec 005 §4.12](005-authentication-system-redesign.md#412-plugin-principals-and-credentials).
 The chart does not mount an OpenEverest access-token Secret and the controller does not
-mint tokens or hold the signing key. The Plugin is the identity anchor whether the chart
-created it directly or through an `InstalledExtension`; deleting the Plugin revokes it.
+mint tokens or hold the signing key. The Plugin, created by the chart, is the identity
+anchor; deleting the Plugin revokes it.
 External backends do not get this Kubernetes workload identity and must use their
 separately configured credentials until external workload federation is specified.
 
@@ -912,8 +916,7 @@ disable/re-enable, permission changes, UID replacement, and failed identity look
 **Lifecycle.** The plugin chart owns its Deployment and ServiceAccount; the daemon
 obtains and renews its own access JWT by exchanging the rotating projected token.
 Removing or disabling the Plugin or changing its binding rejects subsequent requests as
-described in spec 005. Removing an `InstalledExtension` alone is not a revocation
-primitive: if the Plugin remains enabled, it remains the identity anchor.
+described in spec 005. If the Plugin remains enabled, it remains the identity anchor.
 
 ### 10.5 Event stream
 
@@ -949,15 +952,15 @@ Delivered as Server-Sent Events (SSE). Each event carries the underlying Kuberne
 | `user.logout` | A user session is invalidated. |
 | `plugin.installed` | A `Plugin` CR is created. |
 | `plugin.uninstalled` | A `Plugin` CR is deleted. |
-| `plugin.enabled` | A plugin becomes ready (enabled via `Plugin` CR or `InstalledExtension` created). |
-| `plugin.disabled` | A plugin becomes not-ready (disabled via `Plugin` CR or `InstalledExtension` deleted). |
+| `plugin.enabled` | A plugin becomes ready (enabled via `Plugin` CR). |
+| `plugin.disabled` | A plugin becomes not-ready (disabled via `Plugin` CR). |
 | `namespace.added` | A namespace is registered with OpenEverest. |
 | `namespace.removed` | A namespace is removed from OpenEverest. |
 | `settings.updated` | Platform settings are modified. |
 
 Events are sourced from two mechanisms:
 
-1. **Kubernetes watches** — the event hub watches `DatabaseCluster`, `Backup`, `Restore`, `Instance`, `Plugin`, and `InstalledExtension` CRs. Changes are normalised into the event envelope and broadcast to subscribers.
+1. **Kubernetes watches** — the event hub watches `DatabaseCluster`, `Backup`, `Restore`, `Instance`, and `Plugin` CRs. Changes are normalised into the event envelope and broadcast to subscribers.
 2. **Direct publish** — API handlers that do not correspond to a watched CR (session create/delete, settings update) call `Hub.Publish()` directly to emit events into the same fan-out pipeline.
 
 **Event envelope.**
@@ -1013,7 +1016,7 @@ Some plugins need to create and manage their own Kubernetes resources in respons
 
 #### Plugins own their Kubernetes RBAC
 
-Plugin Kubernetes RBAC is **shipped by the plugin, not generated by the host**. The plugin's bundle is a Helm chart; the chart's templates include the plugin's `ServiceAccount`, `Role`/`ClusterRole`, and `RoleBinding`/`ClusterRoleBinding`. `everestctl extension install` installs the chart, which applies these objects alongside the plugin's `Deployment`, `Service`, and any plugin-owned `ConfigMap`s.
+Plugin Kubernetes RBAC is **shipped by the plugin, not generated by the host**. The plugin's bundle is a Helm chart; the chart's templates include the plugin's `ServiceAccount`, `Role`/`ClusterRole`, and `RoleBinding`/`ClusterRoleBinding`. Installing the chart (with Helm or through Plugin Hub) applies these objects alongside the plugin's `Deployment`, `Service`, and any plugin-owned `ConfigMap`s.
 
 The host does not:
 
@@ -1034,7 +1037,6 @@ proxysql-plugin/
 ├── values.yaml
 └── templates/
     ├── plugin.yaml             # the Plugin CR
-    ├── installed-extension.yaml # the InstalledExtension CR
     ├── serviceaccount.yaml
     ├── role.yaml               # (or clusterrole.yaml)
     ├── rolebinding.yaml        # (or clusterrolebinding.yaml)
@@ -1046,7 +1048,7 @@ The chart author decides scope: a single `ClusterRole` + `ClusterRoleBinding` fo
 
 #### Plugin CR naming
 
-The `Plugin` and `InstalledExtension` CRs are cluster-scoped singletons keyed by the plugin's canonical id (§7.1). The chart **must** pin their `metadata.name` to `{{ .Chart.Name }}` — never `{{ .Release.Name }}` or `{{ include "chart.fullname" . }}`. Namespaced resources (Deployment, Service, ServiceAccount, RoleBinding, ConfigMap) may still use the release name; their names are not load-bearing.
+The `Plugin` CR is a cluster-scoped singleton keyed by the plugin's canonical id (§7.1). The chart **must** pin its `metadata.name` to `{{ .Chart.Name }}` — never `{{ .Release.Name }}` or `{{ include "chart.fullname" . }}`. Namespaced resources (Deployment, Service, ServiceAccount, RoleBinding, ConfigMap) may still use the release name; their names are not load-bearing.
 
 ```yaml
 # templates/plugin.yaml
@@ -1066,14 +1068,13 @@ spec:
 Consequences:
 
 - Installing the same chart twice under different release names fails on the second install (`Plugin` CR already exists). This is intentional: two installs would race for the same `/v1/clusters/{cluster}/plugins/{name}` route, RBAC resource, and CRD group.
-- Hub vetting rejects charts whose `Plugin` / `InstalledExtension` templates do not pin `metadata.name` to `.Chart.Name`.
-- `everestctl extension install` enforces the same rule on the rendered manifest before applying, covering the raw-`helm install` and GitOps paths via the hub-vetting gate and covering the CLI path directly.
+- Hub vetting rejects charts whose `Plugin` templates do not pin `metadata.name` to `.Chart.Name`. This gate covers every install path (Helm, Plugin Hub, GitOps); the check `everestctl extension install` made on the rendered manifest went with that command (§12).
 
 #### Lifecycle integration — ProxySQL example
 
 1. **Vetting.** The hub publishes a signed ProxySQL chart whose templates include a `ServiceAccount`, a `Role` granting `apps/deployments` and `core/services,configmaps` in the target namespaces, and the corresponding `RoleBinding`. The hub has reviewed the chart before allowing it to be installed.
 
-2. **Installation.** Admin runs `everestctl extension install proxysql`. The CLI fetches the chart, renders it with the cluster-admin's values, and applies all rendered objects — including the `Plugin` CR, the `InstalledExtension` CR, and the plugin's RBAC. Per-cluster end-user access is governed by Everest RBAC (`use` on `plugins` for `{cluster}/proxysql`, §11.2).
+2. **Installation.** Admin installs the `proxysql` chart with Helm or through Plugin Hub. The chart, rendered with the cluster-admin's values, applies all its objects — including the `Plugin` CR and the plugin's RBAC. Per-cluster end-user access is governed by Everest RBAC (`use` on `plugins` for `{cluster}/proxysql`, §11.2).
 
 3. **Cluster creation.** User creates a new PXC cluster. The ProxySQL plugin's `instanceCreateFormSection` renders an "Enable ProxySQL" toggle and configuration fields (exposure mode, resource limits, custom rules).
 
@@ -1088,7 +1089,7 @@ Consequences:
 #### Security boundaries
 
 - The plugin runs in its own pod with its own `ServiceAccount`. It never shares the host's credentials.
-- The plugin's RBAC reach is whatever its chart granted — Helm uninstall removes those objects on `everestctl extension uninstall`.
+- The plugin's RBAC reach is whatever its chart granted — Helm uninstall removes those objects.
 - The host does not proxy or relay Kubernetes API calls. The plugin talks directly to the Kubernetes API server using its own bound credentials.
 - All plugin-created resources should carry standard labels (`app.kubernetes.io/managed-by: everest-plugin-<name>`) for auditability.
 
@@ -1203,7 +1204,7 @@ If the backend is unreachable, the host retries with exponential backoff and set
 
 #### Access scoping
 
-Plugin CRs are permitted in any namespace of a cluster where the caller has Everest RBAC to `use` the plugin (the cluster-scoped `plugins` resource, object `{cluster}/{name}`, §11.2). The host rejects (via a validating webhook or informer-level filter) any CR created by a user without that grant. There is no separate per-namespace enable list on the `InstalledExtension` — access scoping is a pure RBAC concern, consistent with how other cluster-scoped resources are gated.
+Plugin CRs are permitted in any namespace of a cluster where the caller has Everest RBAC to `use` the plugin (the cluster-scoped `plugins` resource, object `{cluster}/{name}`, §11.2). The host rejects (via a validating webhook or informer-level filter) any CR created by a user without that grant. There is no separate per-namespace enable list — access scoping is a pure RBAC concern, consistent with how other cluster-scoped resources are gated.
 
 #### Security & validation
 
@@ -1265,6 +1266,8 @@ For **daemon mode**, the autonomous workload token (§10.4) is bound to the Plug
 
 ## 12. `everestctl` Integration
 
+> **Removed before GA.** The whole `everestctl extension` command (`run`, `list`, `info`, `install`, `uninstall`, and the planned `upgrade` and `export`) and `Plugin.spec.cli` were removed before GA (openeverest/openeverest#4017). Plugins and providers are installed with Helm or through Plugin Hub. A catalog-aware CLI installer, and CLI contributions, may come back later as an additive change. The design below is kept for reference.
+
 Go's `plugin` package is Linux-only and fragile across compiler versions. WASM toolchains are promising but immature. The pragmatic choice is **subcommand-via-shellout**.
 
 ### How it works
@@ -1316,7 +1319,7 @@ Backend and CLI images are separate OCI images referenced by digest from `manife
 - `spec.compatibleHostVersions` is a semver range (same syntax as npm).
 - `spec.compatibleUiContractVersions` is a semver range over the host's React major (§9.5). Both ranges are also checked when the UI loads the bundle.
 - The host rejects installation of a plugin whose range does not include the running host version.
-- Plugins are upgraded independently of the host: `everestctl extension upgrade <name>`.
+- Plugins are upgraded independently of the host, with Helm or through Plugin Hub.
 
 ### 13.3 Air-gapped environments
 
@@ -1328,7 +1331,7 @@ everestctl extension export sql-explorer --output sql-explorer.tar
 everestctl extension install --from-tar sql-explorer.tar
 ```
 
-The `--from-tar` flag pushes images into the in-cluster registry if one is configured (e.g., Harbor), then creates the `Plugin` CR.
+The `--from-tar` flag pushes images into the in-cluster registry if one is configured (e.g., Harbor), then creates the `Plugin` CR. These commands were never built and went with the `everestctl extension` command (§12).
 
 ## 14. Security Considerations
 
@@ -1343,7 +1346,7 @@ The `--from-tar` flag pushes images into the in-cluster registry if one is confi
 | In-cluster lateral movement | The chart ships the backend's dedicated `ServiceAccount` and Kubernetes RBAC; OpenEverest API permissions do not generate Kubernetes roles. Control access to the account and its tokens as described in spec 005 §4.12. |
 | Supply chain | Manifest must include OCI image digests. Host verifies cosign signatures when `spec.signatureVerification: true` is set on the cluster. |
 | Secrets in manifests | Credentials for external backends are stored exclusively in `Secret` resources, never in the `Plugin` CR itself. |
-| Admin-only install | Creating a `Plugin` CR and the corresponding `InstalledExtension` requires cluster-admin RBAC. Per-cluster access for end users is granted via Everest RBAC (`use` on the `plugins` resource for `{cluster}/{name}`, §11.2); regular users only get `use` on the specific plugin/cluster combinations the admin allows. |
+| Admin-only install | Creating a `Plugin` CR requires cluster-admin RBAC. Per-cluster access for end users is granted via Everest RBAC (`use` on the `plugins` resource for `{cluster}/{name}`, §11.2); regular users only get `use` on the specific plugin/cluster combinations the admin allows. |
 | Plugin token theft | Delegated tokens last at most 5 minutes and are revoked with their parent session. Workload JWTs are short-lived, kept in memory, and bound to the live Plugin and workload binding. Both are rejected on the plugin proxy (§10.2, §10.4 and spec 005 §4.12). |
 | Forged events | The event stream is delivered over the plugin's authenticated HTTPS connection to OpenEverest — there is no inbound push the plugin needs to validate. |
 | Event-driven privilege escalation | Events are informational only — they do not authorise the plugin to perform any action. Any follow-up API call still goes through normal RBAC checks. |
@@ -1372,7 +1375,6 @@ graph TB
 
     subgraph Kubernetes
         PluginCR[Plugin CR]
-        PIcr[InstalledExtension CR]
         Secret[Secret\nCredentials]
     end
 
@@ -1397,7 +1399,6 @@ graph TB
     TokenSvc -->|short-lived access JWT| Daemon
     Daemon -->|API calls with access JWT| API
     API --> PluginCR
-    API --> PIcr
     API --> Secret
 ```
 
@@ -1420,7 +1421,7 @@ graph TB
    OpenEverest brokers them on demand via `GET /v1/databases/{id}/connection-details`, gated by the user's existing RBAC. Tokens are short-lived (15 min). Plugins never cache or store credentials.
 
 4. **Single plugin model or distinct shapes?**
-   Single model with optional parts. A plugin that sets only `frontend` is a UI-only extension. One that sets only `backend` (with no `frontend`) is a headless integration or CLI tool. A full plugin sets both. `everestctl` already handles all cases.
+   Single model with optional parts. A plugin that sets only `frontend` is a UI-only extension. One that sets only `backend` (with no `frontend`) is a headless integration or CLI tool. A full plugin sets both.
 
 5. **Can a plugin interact with spec 001 resources (`DatabaseCluster`, `Instance`)?**
    Delegated requests can do only what both the user and `spec.access.delegated.permissions` allow (§10.2). Autonomous daemon identities can read declared resources through the OpenEverest API but cannot mutate them (§10.4). Infrastructure plugins may also use their chart-provided Kubernetes RBAC (§10.7); the OpenEverest API ceiling does not replace that separate trust boundary.
@@ -1429,16 +1430,16 @@ graph TB
    Yes. ESM dynamic `import()` is supported by all modern browsers. Import maps handle shared dependency deduplication. The React shell already uses Vite; the ESM loader is a natural extension. (See §9 for details.)
 
 7. **What does the `everestctl` extension surface look like?**
-   Subcommand-via-shellout to a plugin-declared OCI image. `everestctl extension run <name> -- <args>` execs the container with a short-lived API token injected. (See §12 for details.)
+   Subcommand-via-shellout to a plugin-declared OCI image. `everestctl extension run <name> -- <args>` execs the container with a short-lived API token injected. (See §12 for details; removed before GA.)
 
 8. **How are plugins versioned independently of the host?**
-   SemVer on the plugin; `spec.compatibleHostVersions` semver range in the manifest; host enforces the range at install time and again when the UI loads the bundle, together with `spec.compatibleUiContractVersions` (§9.5). Plugins upgrade independently via `everestctl extension upgrade`, and bundle their own MUI so host UI upgrades don't force a plugin rebuild (§8.1).
+   SemVer on the plugin; `spec.compatibleHostVersions` semver range in the manifest; host enforces the range at install time and again when the UI loads the bundle, together with `spec.compatibleUiContractVersions` (§9.5). Plugins upgrade independently (with Helm or through Plugin Hub), and bundle their own MUI so host UI upgrades don't force a plugin rebuild (§8.1).
 
 9. **Are there categories of plugins we would explicitly disallow?**
    Autonomous daemon identities cannot write any OpenEverest resource or access Secrets or connection credentials, irrespective of declarations or policy (§10.4). This is an API authorization ceiling, not a Kubernetes Role generated by the host. Delegated user requests are separate (§10.2).
 
 10. **Air-gapped / regulated environments?**
-    Supported via `everestctl extension export` / `--from-tar`. Images pushed to the in-cluster registry; no internet egress required after initial export.
+    Supported via `everestctl extension export` / `--from-tar`. Images pushed to the in-cluster registry; no internet egress required after initial export. (Not built; removed with the `everestctl extension` command, §12.)
 
 ## 17. Phased Roadmap
 
@@ -1446,15 +1447,15 @@ graph TB
 
 Deliver the minimal complete path for a plugin author to ship a UI page.
 
-- `Plugin` and `InstalledExtension` CRDs (both cluster-scoped; install metadata only — no per-namespace enable list).
+- `Plugin` and `InstalledExtension` CRDs (both cluster-scoped; install metadata only — no per-namespace enable list). `InstalledExtension` was removed before GA (§7.2).
 - `GET /v1/clusters/{cluster}/plugins` discovery endpoint.
 - `GET /v1/installed-extensions` list endpoint.
 - Dynamic ESM loader in the React shell.
 - `@openeverest/plugin-sdk` stub: `registerExtension`, `useEverestApi`.
 - Extension points: `route` and `sidebarItem` only.
 - Simple backend proxy (`/v1/clusters/{cluster}/plugins/{name}/*`) with session auth.
-- Admin-only `InstalledExtension` create gate in RBAC.
-- `everestctl extension install / list / uninstall`.
+- Admin-only `InstalledExtension` create gate in RBAC (removed before GA, §7.2).
+- `everestctl extension install / list / uninstall` (removed before GA, §12).
 
 ### Phase 2 — Multi-tenant & access control
 
@@ -1478,7 +1479,7 @@ Unlocks the metering / billing / audit / external-sync class of plugins.
 
 ### Phase 4 — Infrastructure plugins & form extension points
 
-- Helm-based plugin install: `everestctl extension install` fetches the plugin chart and applies it, creating the `Plugin` CR, the plugin's `ServiceAccount`/`Role`/`RoleBinding` (or `ClusterRole`/`ClusterRoleBinding`), the backend `Deployment`/`Service`, and the matching `InstalledExtension`.
+- Helm-based plugin install: `everestctl extension install` fetches the plugin chart and applies it, creating the `Plugin` CR, the plugin's `ServiceAccount`/`Role`/`RoleBinding` (or `ClusterRole`/`ClusterRoleBinding`), the backend `Deployment`/`Service`, and the matching `InstalledExtension`. (The CLI installer and the CRD were removed before GA; the chart is installed with Helm or through Plugin Hub, §12.)
 - Plugin hub integration hooks: chart digest pinning, signature checks at install time (the full trust model is a separate spec).
 - `instanceCreateFormSection` and `instanceEditFormSection` extension points.
 - `POST /v1/clusters/{cluster}/plugins/{name}/instance-config` endpoint for plugin config handoff.
@@ -1487,8 +1488,8 @@ Unlocks the metering / billing / audit / external-sync class of plugins.
 ### Phase 5 — Rich UI extension points & distribution
 
 - Extension points: `clusterDetailTab`, `clusterAction`, `clusterCard`, `globalDashboardWidget`, `settingsPanel`.
-- `everestctl extension run` shellout for CLI extensions.
-- OCI artifact packaging: `everestctl extension export` / `--from-tar`.
+- `everestctl extension run` shellout for CLI extensions (removed before GA, §12).
+- OCI artifact packaging: `everestctl extension export` / `--from-tar` (removed before GA, §12).
 - Bundle SRI verification + optional cosign signature check.
 - Chart-managed `ServiceAccount`, Kubernetes roles and network policy for backend pods.
 
@@ -1511,7 +1512,7 @@ Unlocks plugins that need persistent, structured, namespace-scoped state without
 - Plugin-to-plugin event bus (opt-in pub/sub via the SDK).
 - External backend support (`externalUrl` + `credentialsSecretRef`) for daemon and event-consumer modes (the external backend opens a held SSE connection back to the host — no inbound push required).
 - Marketplace / catalog UI (`Plugin` browser in the web UI).
-- `everestctl extension upgrade` with version-range enforcement.
+- `everestctl extension upgrade` with version-range enforcement (removed before GA, §12).
 
 ## 18. Implementation Cost & Plugin Author DX
 
@@ -1562,7 +1563,7 @@ Dropping the durable event-bus subsystem trims roughly 700–1,100 LoC and a sig
 4. **Dynamic React Router**. Workable but easy to get wrong (history scope, error boundaries, nested routes). **Mitigation**: prototype the `<PluginHost>` wrapper early in Phase 1.
 5. **API backward compatibility**. Once plugins ship, breaking response shapes (including the event envelope in §10.5) breaks plugins. **Mitigation**: lock the plugin-facing subset of `/v1` early (discovery, plugin-context, connection-details, events) and treat it as a stability boundary; version the event envelope explicitly.
 6. **Dynamic informer lifecycle** (Phase 6). Plugin CRDs are installed at runtime; informers must be started/stopped as plugins are installed or removed. A stale informer watching a deleted CRD will error-loop. **Mitigation**: wrap dynamic informers in a manager that tracks CRD existence via a watch on `apiextensions.k8s.io/v1/customresourcedefinitions`; tear down informers when the CRD disappears. Crossplane solves this same problem with `engine.Start()/Stop()` per composite resource.
-7. **Reconcile endpoint reliability** (Phase 6). If the plugin backend is down, CRs pile up in a pending state. **Mitigation**: exponential backoff with jitter; status condition `Reconciling=Unknown, reason=BackendUnreachable`; surface on `InstalledExtension` status. No silent data loss — CRs stay in etcd, the informer retries.
+7. **Reconcile endpoint reliability** (Phase 6). If the plugin backend is down, CRs pile up in a pending state. **Mitigation**: exponential backoff with jitter; status condition `Reconciling=Unknown, reason=BackendUnreachable`; surface on `Plugin` status. No silent data loss — CRs stay in etcd, the informer retries.
 
 ### 18.3 Plugin author developer experience
 
@@ -1572,7 +1573,7 @@ The DX investments below are **as important as the architecture itself** and sho
 
 **P0 — minimum required for any external plugin author to succeed:**
 
-- **`everestctl plugin scaffold <name>`** — generates a working plugin in one command: `manifest.yaml`, a TypeScript frontend stub with the SDK wired up, an optional Go backend stub, a `Makefile`, and a sample `InstalledExtension`. This is the single highest-leverage DX item.
+- **`everestctl plugin scaffold <name>`** — generates a working plugin in one command: `manifest.yaml`, a TypeScript frontend stub with the SDK wired up, an optional Go backend stub, and a `Makefile`. This is the single highest-leverage DX item.
 - **Plugin SDK with strong types** — every extension point's props are typed in `@openeverest/plugin-sdk`. Event payloads are typed. The `EverestApi` client is generated from the OpenAPI spec so the client and server types can never drift. Plugin authors never write `any`.
 - **A "Hello World" reference plugin** in the [openeverest/plugin-examples](https://github.com/openeverest/plugin-examples) repo (to be created) covering a UI-only plugin, a daemon plugin, and an event-subscriber plugin. Each example is a working, tested codebase, not a snippet in docs.
 - **A working dev-mode loop**: `everestctl plugin dev` runs the plugin's Vite dev server and patches the host's plugin discovery to point at `http://localhost:3001/main.js`. Hot-reload works in the browser without rebuilding/redeploying anything.
@@ -1582,7 +1583,7 @@ The DX investments below are **as important as the architecture itself** and sho
 - **Manifest linter**: `everestctl plugin lint` validates the manifest against the CRD schema, checks that declared permissions exist in the OpenAPI spec, verifies SemVer ranges, and warns on unsigned bundles.
 - **Mock SDK for unit tests**: `@openeverest/plugin-sdk/testing` exports `mockEverestApi()`, `mockUser()`, `renderInPluginHost()` so plugin components can be unit-tested in isolation without spinning up a cluster.
 - **Backend SDK packages** (`@openeverest/plugin-backend-sdk` for Node, plus a Go module): wraps JWT verification, event signature verification, the service-token bootstrap, and the OpenEverest API client. Plugin backends shouldn't have to reimplement these.
-- **Compatibility check at install time**: `everestctl plugin install` refuses to install plugins whose `compatibleHostVersions` excludes the running host, with a clear error message.
+- **Compatibility check at install time**: `everestctl plugin install` refuses to install plugins whose `compatibleHostVersions` excludes the running host, with a clear error message. (The CLI installer was removed before GA, §12; the check applies wherever the plugin is installed.)
 
 **P2 — ecosystem-grade polish:**
 

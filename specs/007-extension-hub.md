@@ -3,7 +3,7 @@
 *   **Status:** Draft
 *   **Authors:** @recharte
 *   **Created:** 2026-05-18
-*   **Last Updated:** 2026-10-30
+*   **Last Updated:** 2026-12-23
 *   **Related Issues:** openeverest/roadmap#1
 
 ---
@@ -152,7 +152,7 @@ To install, run:
 
 - `helm install` executed by the CLI (Phase 2)
 - OCI digest pinning (Phase 2)
-- `InstalledExtension` CRD and reconciler (Phase 3)
+- Upgrade detection in plugin-hub (Phase 3)
 - UI Extensions page (Phase 4)
 - Verified-publisher badge, healthcheck automation (Phase 5)
 - Frontend bundle distribution (Phase 6)
@@ -169,7 +169,7 @@ The `integration` extension type (§4.3) is additive in the same way: a new `met
 |-------|------|-----------------|
 | **1 — Developer preview** | Hub repo, simplified formula, static index, `list`/`info` CLI | Baseline + `metadata.maturity` and `spec.capabilities` introduced as optional fields |
 | **2 — CLI install** | Digest pinning required, `install`/`upgrade`/`uninstall` CLI, `--allow-prerelease` gate for non-stable maturity | `digest` becomes required in `channels`; `maturity` enum validated; `capabilities` shape validated (map of scalars/string arrays) |
-| **3 — Lifecycle** | `InstalledExtension` CRD + reconciler | No formula changes |
+| **3 — Lifecycle** | Upgrade and drift detection in plugin-hub, read from core's public API (§4.10); nothing in core | No formula changes |
 | **4 — UI** | Extensions browser page, in-product install, maturity badges, capability filter facets | No formula changes |
 | **5 — Trust** | Verified-publisher automation, healthchecks, federation hooks, optional automated `capabilities` verification | `verification` block, `health` field in index |
 | **6 — Generic plugins / frontend** | OCI frontend artifact, bundle serving | `frontend` artifact block |
@@ -618,8 +618,6 @@ sequenceDiagram
     OCI-->>CLI: Chart archive
     CLI->>K8s: helm install (digest-pinned, with defaultValues)
     K8s-->>CLI: Release created
-    CLI->>K8s: Create InstalledExtension CR
-    K8s-->>CLI: CR created
     CLI-->>User: ✓ Installed percona-server-mongodb v0.7.2 (stable)
 ```
 
@@ -640,11 +638,11 @@ sequenceDiagram
 
 **Key behaviors:**
 
-1. **Index caching** — `everestctl` and the OpenEverest API cache `index.json` with a configurable TTL (default: 1 hour). `everestctl extension update-index` forces a refresh.
+1. **Index caching** — only clients cache `index.json`: `everestctl` and plugin-hub, each with a configurable TTL (default: 1 hour). `everestctl extension update-index` forces a refresh. The OpenEverest API never fetches or caches the index (§4.10).
 2. **Compatibility gating** — the resolver refuses to install extensions whose `compatibility.openeverest` range doesn't match the running core version. The UI hides incompatible entries.
 3. **Channel selection** — defaults to `defaultChannel`; user can override with `--channel edge`.
 4. **Digest pinning** — the exact OCI manifest digest from the formula is used for the pull. No tag resolution occurs at install time. This guarantees the same bits reviewed in the PR are what gets installed.
-5. **InstalledExtension CR** — records what's installed, from which channel, at which digest. Enables upgrade detection (channel head moved), drift detection, and uninstall.
+5. **Installed state** — core keeps no catalog state (no catalog ID, channel, or digest). Plugin-hub reads what's installed from core's public API and compares it with its cached index for upgrade detection (channel head moved) and drift detection; uninstall is done by the client, as install is (§4.10).
 6. **Air-gap escape hatch** — the catalog URL is configurable (`everestctl extension catalog add <url>`). OCI refs are mirrorable with standard tools. A future `everestctl extension mirror` command can automate this.
 7. **Gated extensions** — entries with `access: gated` appear in the catalog for discovery but skip the install path entirely. The UI and CLI surface a "Contact vendor" CTA pointing at `spec.gated.contactUrl`; no chart reference, version, or command snippet is rendered. `everestctl extension install <gated-name>` hard-fails with a message pointing at `contactUrl`. A future phase may add license-key / private-registry-auth flows on top of the same `spec.gated` block without a schema break.
 
@@ -769,49 +767,16 @@ Maturity gating: when the resolved extension has `maturity: alpha` or `maturity:
 - **Installed** — list of installed extensions with current version, channel, available upgrades, maturity, and health status.
 - **Upgrade** — one-click upgrade to channel head with diff preview.
 
-### 4.10 InstalledExtension CRD
+### 4.10 Core Boundary
 
-Tracks cluster state of installed extensions:
+**Core depends on nothing in plugin-hub or the catalog.** Plugin-hub uses core's public API, like any other client. Core never fetches, caches, or reads `index.json`, never calls plugin-hub, and has no CRD or controller that carries catalog state (catalog ID, channel, digest, available upgrade). Core keeps working, air-gapped, with plugin-hub not installed. This follows spec 009 §8, which keeps privileged, internet-capable code out of core: installing and upgrading extensions needs cluster-admin and registry or internet access. Any future install or lifecycle controller follows the same rule: it ships outside core and uses core's public API.
 
-```yaml
-apiVersion: hub.openeverest.io/v1alpha1
-kind: InstalledExtension
-metadata:
-  name: percona-server-mongodb
-  namespace: openeverest-system
-spec:
-  # Reference back to hub metadata.
-  extensionName: percona-server-mongodb
-  type: provider  # provider | plugin | integration
-  catalogId: openeverest-official
-  channel: stable
-  version: "0.7.2"
-  chartDigest: "sha256:a1b2c3d4e5f6..."
-  frontendDigest: ""  # empty for providers without UI
-  helm:
-    releaseName: provider-percona-server-mongodb
-    namespace: openeverest-system
-    values: {}
-status:
-  phase: Installed  # Installed | Upgrading | Failed | Uninstalling
-  installedAt: "2026-05-18T12:00:00Z"
-  lastChecked: "2026-05-18T13:00:00Z"
-  availableUpgrade:
-    version: "0.8.0"
-    digest: "sha256:..."
-  conditions:
-    - type: Ready
-      status: "True"
-      lastTransitionTime: "2026-05-18T12:01:00Z"
-    - type: UpgradeAvailable
-      status: "True"
-      message: "0.8.0 available on stable channel"
-```
+An earlier draft of this spec added an `InstalledExtension` CRD with a reconciler in core that compared installed digests with the cached index. It is dropped (openeverest/openeverest#4017). Plugin-hub owns that work instead:
 
-A reconciler in OpenEverest core watches `InstalledExtension` resources to:
-- Detect available upgrades (compare installed digest vs current channel head in cached index).
-- Set conditions and surface them in the UI.
-- Handle uninstall cleanup (Helm uninstall + frontend bundle removal).
+- **Upgrade and drift detection** — compare what's installed, read from core's public API, with the current channel head in plugin-hub's cached index, and surface it on the Installed and Upgrade views (§4.9).
+- **Uninstall cleanup** — done by the client that runs the uninstall (`everestctl` or plugin-hub): Helm uninstall plus frontend bundle removal.
+
+**Identity and discovery.** Core learns an installed extension's identity from its own CRs, not from the catalog: `Provider` and `Plugin` carry a display name, description, vendor, and an inline `iconData` (openeverest/openeverest#4015). Core links to discovery of extensions that aren't installed yet only through enabled plugins that declare an `extensionCatalog` extension point, such as plugin-hub (openeverest/openeverest#4016).
 
 ### 4.11 Compatibility & Resolution Rules
 
@@ -858,7 +823,7 @@ For high-velocity authors, a **GitHub Action template** is provided that automat
 * [ ] Browseable website deployed at `hub.openeverest.io` (or equivalent), rendering README, metadata, and logos for each extension.
 * [ ] `everestctl extension search|info|install|list|upgrade|uninstall` commands implemented and documented.
 * [ ] OpenEverest UI Extensions page implemented (browse, detail, install, installed list, upgrade).
-* [ ] `InstalledExtension` CRD registered in cluster; reconciler running in OpenEverest core.
+* [ ] Plugin-hub detects available upgrades from core's public API and its cached index. Core has no `InstalledExtension` CRD or catalog-reading controller, and works with plugin-hub not installed (§4.10).
 * [ ] Provider `percona-server-mongodb` published as the first formula and installable end-to-end via CLI and UI.
 * [ ] At least one generic plugin with a frontend bundle published and installable end-to-end (validates the frontend-OCI path).
 * [ ] Monitoring integrations (`monitoring-pmm`, `monitoring-prometheus`, `monitoring-coroot`) published under `extensions/integrations/` with a `spec.integration` block validated by `schemas/formula-v1.json`, and the index emits the `integration` field.
@@ -885,7 +850,7 @@ For high-velocity authors, a **GitHub Action template** is provided that automat
 
 ## 7. Open Questions
 
-1. **InstalledExtension CRD API group** — should it live in `core.openeverest.io/v1alpha1` (consistent with Instance/Provider) or a new `hub.openeverest.io/v1alpha1` (cleaner separation, independent lifecycle)? Leaning toward `hub.openeverest.io/v1alpha1`.
+1. **InstalledExtension CRD API group** — answered: there is no `InstalledExtension` CRD; core keeps no catalog state (§4.10).
 
 2. **Frontend bundle storage** — PVC (durable, requires StorageClass), ConfigMap (size-limited to 1MiB, simple), in-memory cache (lost on restart), or stream-from-OCI-on-demand (stateless but cold-start on every pod restart)? Likely PVC with ConfigMap fallback for tiny bundles.
 
@@ -909,7 +874,7 @@ For high-velocity authors, a **GitHub Action template** is provided that automat
 
 12. **Capability vocabulary promotion** — when should the recommended vocabulary in `docs/CAPABILITIES.md` get promoted to a validated, category-scoped taxonomy? Phase 5 healthcheck-driven verification is the natural moment (e.g., scrape chart for backup CRDs to corroborate `backups: true`).
 
-13. **Maturity downgrade notification** — should maturity downgrades (e.g., `stable` → `beta`) trigger a consumer-facing notification on already-installed extensions via the `InstalledExtension` reconciler? Or is the next-upgrade-attempt warning sufficient?
+13. **Maturity downgrade notification** — should maturity downgrades (e.g., `stable` → `beta`) trigger a consumer-facing notification on already-installed extensions via plugin-hub's upgrade detection (§4.10)? Or is the next-upgrade-attempt warning sufficient?
 
 14. **Gated-extension automation** — the current design stops at a "Contact vendor" CTA. Follow-up questions: (a) should `spec.gated` grow a `licenseKeyEndpoint` for the vendor to validate a key entered in the UI, (b) should a `pullSecretRef` field be added so a resolved key can inject a Kubernetes `imagePullSecret` for a private OCI chart, (c) should `everestctl` add a `--gated-acknowledged` escape hatch for users who have obtained credentials out-of-band? All three fit on the existing block without a schema break.
 
@@ -923,6 +888,7 @@ For high-velocity authors, a **GitHub Action template** is provided that automat
 
 * [Spec 001 — Plugins Architecture (Providers)](./001-plugins-architecture.md)
 * [Spec 003 — Generic Plugins (Extensions)](./003-generic-plugins.md)
+* [Spec 009 — Provider Upgrades](./009-provider-upgrades.md) — §8 keeps privileged, internet-capable code out of core
 * [openeverest/monitoring-prometheus](https://github.com/openeverest/monitoring-prometheus) — reference monitoring integration (`MonitoringClass` + controller)
 * [Homebrew formulae](https://docs.brew.sh/Formula-Cookbook) — pointer model with centralized index
 * [Krew plugin index](https://krew.sigs.k8s.io/docs/developer-guide/release/new-plugin/) — YAML manifests in a central git repo
