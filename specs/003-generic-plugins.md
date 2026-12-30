@@ -3,7 +3,7 @@
 *   **Status:** Draft
 *   **Authors:** @spron-in
 *   **Created:** 2026-04-09
-*   **Last Updated:** 2026-12-21 (only assets declared on the Plugin CR load without `api.fetch`; recipe for the rest, §9.2, §9.3). 2026-12-03 (plugin API access: separate delegated and workload declarations, the delegated user token, workload identity, and their authorization ceilings, §7.1, §10.1–10.4, §11.3). 2026-09-28
+*   **Last Updated:** 2026-12-30 (the `data:` URI recipe checks the response and needs `image/svg+xml` for SVGs; CSS `url(...)` images are inlined too, §9.3). 2026-12-21 (only assets declared on the Plugin CR load without `api.fetch`; recipe for the rest, §9.2, §9.3). 2026-12-03 (plugin API access: separate delegated and workload declarations, the delegated user token, workload identity, and their authorization ceilings, §7.1, §10.1–10.4, §11.3). 2026-09-28
 *   **Related Issues:** [openeverest#2661](https://github.com/openeverest/openeverest/issues/2661) (plugin UI design), [openeverest#3076](https://github.com/openeverest/openeverest/pull/3076) (implementation)
 *   **Related specs:** [001 — Modular core / Provider plugins](./001-plugins-architecture.md)
 
@@ -635,9 +635,13 @@ export default defineConfig(({ command }) => ({
   under `api.basePath` needs the session token, which only `api.fetch` sends,
   so a plain `<img>`, `<link>` or `import()` on it gets 401. Load such a file
   with `api.fetch` and inline it as a `data:` URI, or bundle it into the plugin.
-  `blob:` URLs (`URL.createObjectURL`) do not work for images: `img-src` allows
-  only `'self'` and `data:`. For CSS, fetch the text and render it in
-  `<style nonce={api.cssNonce}>`.
+  Check `response.ok` before reading the body: a failed fetch still becomes a
+  `data:` URI, and the image breaks with no error. The `data:` URI keeps the
+  response `Content-Type`, so an SVG renders only when the backend sends it as
+  `image/svg+xml`. `blob:` URLs (`URL.createObjectURL`) do not work for images:
+  `img-src` allows only `'self'` and `data:`. For CSS, fetch the text and render
+  it in `<style nonce={api.cssNonce}>`. An image that CSS loads with `url(...)`
+  is a plain browser request, so inline that image as a `data:` URI as well.
 
 **Browser constraints (host Content Security Policy):**
 
